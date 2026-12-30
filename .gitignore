@@ -23,3 +23,10 @@ htmlcov/
 build/
 dist/
 *.egg-info/
+.coverage.*
+coverage.xml
+*.pem
+*.key
+.idea/
+.vscode/
+.DS_Store
