@@ -1,6 +1,6 @@
 from mcp.server.fastmcp import FastMCP
 
-from youtube_mcp import analytics, google, state, videos
+from youtube_mcp import analytics, google, playlists, state, videos
 
 
 def list_channels() -> dict[str, list[dict[str, str]]]:
@@ -25,4 +25,7 @@ mcp = FastMCP("bleschunov-youtube-mcp", log_level="WARNING")
 mcp.add_tool(list_channels)
 mcp.add_tool(check_channel)
 mcp.add_tool(videos.get_video_status)
+mcp.add_tool(playlists.list_playlists)
+mcp.add_tool(playlists.create_playlist)
+mcp.add_tool(playlists.add_video_to_playlist)
 mcp.add_tool(analytics.get_analytics)
