@@ -32,6 +32,8 @@ def check_response(response: httpx.Response) -> None:
         reason = None
     if response.status_code == 401:
         raise UserError("Авторизация недействительна. Повторите connect для канала.")
+    if reason == "uploadLimitExceeded":
+        raise UserError("Исчерпан дневной лимит загрузок канала. Повторите попытку позже.")
     if response.status_code == 429 or reason in (
         "quotaExceeded",
         "dailyLimitExceeded",
