@@ -15,6 +15,7 @@ from youtube_mcp.errors import UserError
 
 DATA_API = "https://youtube.googleapis.com/youtube/v3/"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
+VIDEO_NOT_FOUND = "Видео не найдено. Проверьте ID видео и доступ к нему на канале."
 SCOPES = [
     "https://www.googleapis.com/auth/youtube.force-ssl",
     "https://www.googleapis.com/auth/youtube.readonly",
@@ -43,6 +44,8 @@ def check_response(response: httpx.Response) -> None:
         raise UserError("Исчерпана квота YouTube. Проверьте лимиты проекта в Google Cloud.")
     if response.status_code == 403:
         raise UserError("Недостаточно прав. Проверьте разрешения канала и включённые API.")
+    if reason == "videoNotFound":
+        raise UserError(VIDEO_NOT_FOUND)
     raise UserError("Ошибка YouTube. Проверьте параметры и результат операции.")
 
 
