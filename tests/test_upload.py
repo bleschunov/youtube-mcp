@@ -93,6 +93,28 @@ def test_upload_sends_visibility_and_schedules_private_video_in_utc(google: Goog
             assert json.loads(start.content)["status"] == expected
 
 
+def test_unknown_arguments_cannot_start_a_second_or_unscheduled_upload(google: Google) -> None:
+    assert google.connect().returncode == 0
+    video = google.home / "film.mp4"
+    video.write_bytes(b"film")
+    google.requests.clear()
+    with mcp_client() as client:
+        for args in [
+            {"operationId": "a" * 32},
+            {"publishAt": "2099-01-01T12:00:00Z", "visibility": "public"},
+            {"client_secret": "secret-canary"},
+        ]:
+            result = client.call(
+                "upload_video", channel="UCone", path=str(video), title="Фильм", **args
+            )
+            assert result["isError"] and "параметр" in str(result)
+            assert "canary" not in str(result)
+            assert not google.requests
+        for tool in client.request("tools/list")["tools"]:
+            assert tool["inputSchema"]["additionalProperties"] is False
+    assert "canary" not in client.stderr
+
+
 def test_invalid_visibility_or_schedule_never_starts_upload(google: Google) -> None:
     assert google.connect().returncode == 0
     video = google.home / "film.mp4"
@@ -305,13 +327,39 @@ def test_upload_requires_a_readable_nonempty_video_before_opening_session(google
     empty.touch()
     other = google.home / "notes.txt"
     other.write_text("private")
+    dotenv = google.home / ".env"
+    dotenv.write_text("API_KEY=canary")
+    secret = google.home / "private.key"
+    secret.write_bytes(b"\x00canary")
     google.requests.clear()
     with mcp_client() as client:
-        for path in [google.home / "missing.mp4", google.home, empty, other]:
+        for path in [google.home / "missing.mp4", google.home, empty, other, dotenv, secret]:
             result = client.call("upload_video", channel="UCone", path=str(path), title="Фильм")
             assert result["isError"]
             assert "файл" in str(result).lower()
+            assert "canary" not in str(result)
     assert not any(r.method in {"POST", "PUT"} for r in google.requests)
+
+
+def test_upload_accepts_unusual_video_extensions_and_mp4_signature(google: Google) -> None:
+    assert google.connect().returncode == 0
+
+    def upload(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, headers={"Location": SESSION})
+        return httpx.Response(201, json={"id": "video-id"})
+
+    google.routes[UPLOAD] = upload
+    with mcp_client() as client:
+        for name, data in [
+            ("film.MXF", b"film"),
+            ("film", b"\x00\x00\x00\x14ftypisom\x00\x00\x02\x00mp41"),
+        ]:
+            video = google.home / name
+            video.write_bytes(data)
+            result = client.call("upload_video", channel="UCone", path=str(video), title="Фильм")
+            assert not result["isError"], result
+    assert len([r for r in google.requests if r.method == "PUT"]) == 2
 
 
 def test_file_truncated_during_upload_does_not_send_an_invalid_range(google: Google) -> None:
@@ -344,6 +392,10 @@ def test_invalid_video_metadata_cannot_start_a_session(google: Google) -> None:
             {"description": "описание>"},
             {"description": "я" * 5001},
             {"tags": ["выпуск", "  "]},
+            {"tags": ["я" * 101]},
+            {"tags": ["a"]},
+            {"tags": ["é"]},
+            {"tags": ["выпуск", "выпуск"]},
             # The five separators and quotes around the final tag bring this to 501.
             {"tags": [letter * 98 for letter in "abcde"] + ["a bc"]},
             {"category_id": "0"},

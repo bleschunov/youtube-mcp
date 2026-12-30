@@ -16,7 +16,7 @@ def test_rename_keeps_other_writable_metadata_and_does_not_change_visibility(
         "channelId": "UCone",
         "title": "Прогулка",
         "description": "От крепости до набережной",
-        "tags": ["Сербия", "пешая прогулка"],
+        "tags": ["Сербия", "пешая прогулка", "A"],
         "categoryId": "19",
         "defaultLanguage": "ru",
         "defaultAudioLanguage": "sr",
@@ -44,7 +44,7 @@ def test_rename_keeps_other_writable_metadata_and_does_not_change_visibility(
             "video_id": "abcdefghijk",
             "title": "Прогулка по Белграду",
             "description": "От крепости до набережной",
-            "tags": ["Сербия", "пешая прогулка"],
+            "tags": ["Сербия", "пешая прогулка", "A"],
             "category_id": "19",
         }
 
@@ -58,7 +58,7 @@ def test_rename_keeps_other_writable_metadata_and_does_not_change_visibility(
         "snippet": {
             "title": "Прогулка по Белграду",
             "description": "От крепости до набережной",
-            "tags": ["Сербия", "пешая прогулка"],
+            "tags": ["Сербия", "пешая прогулка", "A"],
             "categoryId": "19",
             "defaultLanguage": "ru",
             "defaultAudioLanguage": "sr",
@@ -159,6 +159,8 @@ def test_invalid_fields_and_unavailable_category_never_reach_update(google: Goog
             {"title": ""},
             {"description": "<html>"},
             {"tags": [""]},
+            {"tags": ["A"]},
+            {"tags": ["выпуск", "выпуск"]},
             {"category_id": "999"},
         ):
             result = client.call(

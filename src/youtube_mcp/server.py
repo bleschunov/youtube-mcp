@@ -1,4 +1,8 @@
+from collections.abc import Sequence
+from typing import Any
+
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ContentBlock, Tool
 
 from youtube_mcp import (
     analytics,
@@ -10,6 +14,30 @@ from youtube_mcp import (
     upload_state,
     videos,
 )
+from youtube_mcp.errors import UserError
+
+
+class YouTubeMCP(FastMCP[None]):
+    """Reject unknown arguments before FastMCP can silently drop e.g. operationId."""
+
+    async def list_tools(self) -> list[Tool]:
+        tools = await super().list_tools()
+        for tool in tools:
+            tool.inputSchema["additionalProperties"] = False
+        return tools
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any]
+    ) -> Sequence[ContentBlock] | dict[str, Any]:
+        for tool in await self.list_tools():
+            if tool.name == name:
+                fields = tool.inputSchema["properties"]
+                if arguments.keys() - fields.keys():
+                    raise UserError(
+                        f"Неизвестный параметр. Проверьте имена параметров {name} по схеме."
+                    )
+                break
+        return await super().call_tool(name, arguments)
 
 
 def list_channels() -> dict[str, list[dict[str, str]]]:
@@ -30,7 +58,7 @@ def check_channel(channel: str) -> dict[str, str]:
         return {"id": info["id"], "title": info["title"]}
 
 
-mcp = FastMCP("bleschunov-youtube-mcp", log_level="WARNING")
+mcp = YouTubeMCP("bleschunov-youtube-mcp", log_level="WARNING")
 mcp.add_tool(list_channels)
 mcp.add_tool(check_channel)
 mcp.add_tool(videos.list_videos)

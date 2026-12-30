@@ -23,6 +23,10 @@ from youtube_mcp.upload_state import PendingUpload, operation_lock
 UPLOAD = "https://youtube.googleapis.com/upload/youtube/v3/videos"
 CHUNK_SIZE = 8 * 1024 * 1024
 UNKNOWN_RESULT = "Результат загрузки неизвестен. Проверьте видео в YouTube Studio."
+# MIME registries vary by OS, especially for formats like MXF.
+VIDEO_SUFFIXES = (
+    ".3gp .3gpp .avi .flv .m2ts .m4v .mkv .mov .mp4 .mpeg .mpg .mts .mxf .ogv .webm .wmv"
+).split()
 
 
 class ExpiredUpload(UserError):
@@ -60,10 +64,17 @@ def video_snippet(
     if len(description) > 5000 or "<" in description or ">" in description:
         raise UserError("Укажите описание до 5000 символов без угловых скобок.")
     snippet: dict[str, object] = {"title": title, "description": description}
-    if tags:
-        length = len(tags) - 1 + sum(len(tag) + (2 if " " in tag else 0) for tag in tags)
-        if length > 500 or any(not tag.strip() for tag in tags):
-            raise UserError("Укажите непустые теги до 500 символов с разделителями и кавычками.")
+    if tags is not None:
+        cleaned = [tag.strip() for tag in tags]
+        if "" in cleaned or any(len(tag) > 100 for tag in tags):
+            raise UserError("Укажите непустые теги до 100 символов каждый.")
+        if any(len(tag) == 1 and ord(tag) <= 255 for tag in cleaned):
+            raise UserError("Тег из одного символа Latin-1 недопустим. Дополните тег.")
+        if len(set(cleaned)) != len(tags):
+            raise UserError("Удалите повторяющиеся теги.")
+        length = len(",".join(tags)) + sum(2 for tag in tags if " " in tag)
+        if length > 500:
+            raise UserError("Сократите теги до 500 символов с разделителями и кавычками.")
         snippet["tags"] = tags
     if category_id is not None:
         if not re.fullmatch("[1-9][0-9]*", category_id):
@@ -154,22 +165,38 @@ class VideoFile:
         return chunk
 
 
+def video_mime(source: Path, file: BufferedReader) -> str:
+    mime = mimetypes.guess_file_type(source)[0] or ""
+    if mime.startswith("video/"):
+        return mime
+    if source.suffix.lower() in VIDEO_SUFFIXES:
+        return "application/octet-stream"
+    try:
+        header = file.peek(12)[:12]
+    except OSError:
+        raise UserError("Не удалось прочитать видеофайл. Проверьте доступ к файлу.") from None
+    if header[4:8] == b"ftyp" and header[8:] in {b"isom", b"mp41", b"mp42", b"avc1", b"qt  "}:
+        return "application/octet-stream"
+    if header.startswith(b"\x1a\x45\xdf\xa3") or (header[:4] == b"RIFF" and header[8:] == b"AVI "):
+        return "application/octet-stream"
+    raise UserError("Укажите путь к видеофайлу, например MP4, MOV или WebM.")
+
+
 @contextmanager
 def open_video(path: str) -> Iterator[VideoFile]:
     source = Path(path)
-    mime = mimetypes.guess_file_type(source)[0] or "application/octet-stream"
-    if not mime.startswith("video/") and mime != "application/octet-stream":
-        raise UserError("Укажите путь к видеофайлу.")
     try:
+        source = source.resolve()
         if not source.is_file():
             raise OSError
         file = source.open("rb")
-    except OSError:
+    except OSError, ValueError:
         raise UserError("Не удалось открыть видеофайл. Проверьте путь и права на чтение.") from None
     with file:
         info = os.fstat(file.fileno())
         if not 0 < info.st_size <= 256 * 1024**3:
             raise UserError("Укажите непустой видеофайл размером до 256 ГиБ.")
+        mime = video_mime(source, file)
         yield VideoFile(file, info.st_size, mime, info.st_mtime_ns)
 
 

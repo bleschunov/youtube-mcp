@@ -87,15 +87,13 @@ def update_video_metadata(
         snippet = upload.video_snippet(
             title if title is not None else current["title"],
             description if description is not None else current.get("description", ""),
-            tags if tags is not None else current.get("tags"),
+            tags,
             category_id if category_id is not None else current["categoryId"],
         )
         if category_id is not None:
             upload.check_category(http, category_id)
-        if tags == []:
-            snippet["tags"] = []
-        for key in ("defaultLanguage", "defaultAudioLanguage"):
-            if key in current:
+        for key in ("tags", "defaultLanguage", "defaultAudioLanguage"):
+            if key not in snippet and key in current:
                 snippet[key] = current[key]
         updated = google.api(
             http,
