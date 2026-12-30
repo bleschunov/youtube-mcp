@@ -192,7 +192,10 @@ def session_url(location: str) -> httpx.URL:
     raise UserError("YouTube не вернул допустимый адрес загрузки. Файл не отправлен.")
 
 
-def start_upload(http: httpx.Client, metadata: VideoMetadata, size: int, mime: str) -> httpx.URL:
+def start_upload(
+    http: google.ChannelClient, metadata: VideoMetadata, size: int, mime: str
+) -> httpx.URL:
+    http.refresh_if_needed()
     # Validation may take time. A past publishAt makes YouTube publish immediately.
     if publish_at := metadata["status"].get("publishAt"):
         check_schedule(datetime.fromisoformat(publish_at))
@@ -221,7 +224,11 @@ def uploaded_id(response: httpx.Response) -> str:
 
 
 def transfer(
-    http: httpx.Client, url: httpx.URL, video: VideoFile, resume: bool, publish_at: str | None
+    http: google.ChannelClient,
+    url: httpx.URL,
+    video: VideoFile,
+    resume: bool,
+    publish_at: str | None,
 ) -> str:
     size = video.size
     offset = probe(http, url, size) if resume else 0
@@ -230,6 +237,7 @@ def transfer(
     while offset < size:
         chunk = video.read_chunk(offset)
         end = offset + len(chunk) - 1
+        http.refresh_if_needed()
         if publish_at:
             check_schedule(datetime.fromisoformat(publish_at), active=True)
         try:
@@ -268,8 +276,9 @@ def transfer(
     raise UserError(UNKNOWN_RESULT)
 
 
-def probe(http: httpx.Client, url: httpx.URL, size: int) -> int | str:
+def probe(http: google.ChannelClient, url: httpx.URL, size: int) -> int | str:
     """Return the first missing byte, or the video ID if YouTube already accepted it."""
+    http.refresh_if_needed()
     response = http.put(url, headers={"Content-Range": f"bytes */{size}"}, content=b"")
     if response.is_success:
         return uploaded_id(response)

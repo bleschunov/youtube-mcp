@@ -182,6 +182,63 @@ def test_large_upload_uses_contiguous_chunks_acknowledged_by_youtube(google: Goo
         offset = end
 
 
+def test_long_upload_refreshes_and_verifies_before_insert_chunks_and_probe(google: Google) -> None:
+    assert google.connect().returncode == 0
+    video = google.home / "long.mp4"
+    video.write_bytes(b"x" * (9 * 1024 * 1024))
+    google.requests.clear()
+
+    def categories(request: httpx.Request) -> httpx.Response:
+        item = {"id": "22", "snippet": {"assignable": True}}
+        return httpx.Response(200, headers={"X-Test-Elapsed-Hours": "2"}, json={"items": [item]})
+
+    def upload(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, headers={"Location": SESSION, "X-Test-Elapsed-Hours": "4"})
+        if not request.content:
+            return httpx.Response(201, json={"id": "done"})
+        if request.headers["Content-Range"].startswith("bytes 0-"):
+            ack = {"Range": f"bytes=0-{len(request.content) - 1}", "X-Test-Elapsed-Hours": "6"}
+            return httpx.Response(308, headers=ack)
+        return httpx.Response(503, headers={"X-Test-Elapsed-Hours": "8"})
+
+    google.routes["/youtube/v3/videoCategories"] = categories
+    google.routes[UPLOAD] = upload
+    with mcp_client() as client:
+        result = client.call(
+            "upload_video", channel="UCone", path=str(video), title="Фильм", category_id="22"
+        )
+        assert result["structuredContent"] == {"channel_id": "UCone", "video_id": "done"}
+    calls = [r for r in google.requests if r.url.path == UPLOAD]
+    assert [r.method for r in calls] == ["POST", "PUT", "PUT", "PUT"]
+    assert not calls[-1].content
+    assert len([r for r in google.requests if r.url.path == "/token"]) == 4
+    for call in calls:
+        assert call.headers["Authorization"] == "Bearer new-canary-UCone"
+        verified = google.requests[google.requests.index(call) - 1]
+        assert verified.url.path == "/youtube/v3/channels"
+        assert verified.headers["Authorization"] == call.headers["Authorization"]
+    assert "canary" not in client.stderr + str(result)
+
+
+def test_changed_channel_after_refresh_stops_before_sending_file(google: Google) -> None:
+    assert google.connect().returncode == 0
+    video = google.home / "film.mp4"
+    video.write_bytes(b"film")
+
+    def switched(request: httpx.Request) -> httpx.Response:
+        google.identities["UCone"] = "UCother"
+        return httpx.Response(200, headers={"Location": SESSION, "X-Test-Elapsed-Hours": "2"})
+
+    google.routes[UPLOAD] = switched
+    with mcp_client() as client:
+        result = client.call("upload_video", channel="UCone", path=str(video), title="Фильм")
+        assert result["isError"] and "connect" in str(result)
+        assert result["structuredContent"]["operation_id"]
+    assert [r.method for r in google.requests if r.url.path == UPLOAD] == ["POST"]
+    assert "canary" not in client.stderr + str(result)
+
+
 def test_invalid_session_destinations_never_receive_a_token_or_bytes(google: Google) -> None:
     assert google.connect().returncode == 0
     video = google.home / "film.mp4"

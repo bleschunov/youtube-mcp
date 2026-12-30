@@ -2,7 +2,7 @@ import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from google.auth.exceptions import TransportError
@@ -142,7 +142,7 @@ def connect_channel(path: Path | None) -> dict[str, str]:
     return channel
 
 
-def authorized(channel_id: str) -> httpx.Client:
+def channel_credentials(channel_id: str) -> Credentials:
     name = f"channel:{channel_id}"
     with state.channels_lock():
         value = state.get_secret(name)
@@ -161,20 +161,33 @@ def authorized(channel_id: str) -> httpx.Client:
             raise UserError(
                 f"Доступ отозван или истёк. Повторите connect для канала {channel_id}."
             ) from None
-    return httpx.Client(
-        base_url=DATA_API,
-        headers={"Authorization": f"Bearer {credentials.token}"},
-    )
+    return cast(Credentials, credentials)
+
+
+class ChannelClient(httpx.Client):
+    def __init__(self, channel_id: str) -> None:
+        super().__init__(base_url=DATA_API)
+        self.channel_id = channel_id
+
+    def verify(self) -> dict[str, str]:
+        self.credentials = channel_credentials(self.channel_id)
+        self.headers["Authorization"] = f"Bearer {self.credentials.token}"
+        info = mine(self)
+        if info["id"] != self.channel_id:
+            raise UserError(
+                f"Google вернул другой канал. Повторите connect и выберите канал {self.channel_id}."
+            )
+        return info
+
+    def refresh_if_needed(self) -> None:
+        # Another process may have renewed or replaced the credentials during this upload.
+        if not self.credentials.valid:
+            self.verify()
 
 
 @contextmanager
-def verified_channel(channel: str) -> Iterator[tuple[httpx.Client, dict[str, str]]]:
+def verified_channel(channel: str) -> Iterator[tuple[ChannelClient, dict[str, str]]]:
     """Verify the selected ID with the same credentials used for this operation."""
     channel_id = state.resolve_channel(channel)
-    with authorized(channel_id) as http:
-        info = mine(http)
-        if info["id"] != channel_id:
-            raise UserError(
-                f"Google вернул другой канал. Повторите connect и выберите канал {channel_id}."
-            )
-        yield http, info
+    with ChannelClient(channel_id) as http:
+        yield http, http.verify()

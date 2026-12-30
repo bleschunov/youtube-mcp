@@ -1,6 +1,7 @@
 """Only loaded in test subprocesses. Route external I/O to the fixture in pytest."""
 
 import os
+from datetime import UTC, datetime, timedelta
 from http.client import HTTPConnection
 from threading import Thread
 from unittest.mock import Mock, patch
@@ -17,6 +18,10 @@ def relay(request: httpx.Request) -> httpx.Response:
     try:
         conn.request(request.method, str(request.url), request.read(), dict(request.headers))
         response = conn.getresponse()
+        if elapsed := response.getheader("X-Test-Elapsed-Hours"):
+            # Move only the Google SDK clock so an upload can span several token lifetimes.
+            now = datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=int(elapsed))
+            patch("google.auth._helpers.utcnow", return_value=now).start()
         return httpx.Response(
             response.status, headers=response.getheaders(), content=response.read()
         )
