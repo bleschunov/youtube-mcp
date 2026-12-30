@@ -1,4 +1,6 @@
 import json
+import time
+from datetime import UTC, datetime, timedelta
 
 import httpx
 
@@ -59,6 +61,90 @@ def test_upload_video_sends_metadata_and_private_video_to_verified_channel(googl
     assert transfer.headers["Content-Range"] == "bytes 0-5/6"
     assert transfer.content == b"\x00film\xff"
     assert "canary" not in str(result) + client.stderr
+
+
+def test_upload_sends_visibility_and_schedules_private_video_in_utc(google: Google) -> None:
+    assert google.connect().returncode == 0
+    video = google.home / "film.mp4"
+    video.write_bytes(b"film")
+
+    def upload(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, headers={"Location": SESSION})
+        return httpx.Response(201, json={"id": "video-id"})
+
+    google.routes[UPLOAD] = upload
+    schedule = {"privacyStatus": "private", "publishAt": "2099-01-01T22:30:00Z"}
+    with mcp_client() as client:
+        for options, expected in [
+            ({"visibility": "private"}, {"privacyStatus": "private"}),
+            ({"visibility": "unlisted"}, {"privacyStatus": "unlisted"}),
+            ({"visibility": "public"}, {"privacyStatus": "public"}),
+            ({"publish_at": "2099-01-01T22:30:00Z"}, schedule),
+            ({"publish_at": "2099-01-02T04:00:00+05:30", "visibility": "private"}, schedule),
+            ({"publish_at": "2099-01-01T14:30:00-08:00"}, schedule),
+        ]:
+            google.requests.clear()
+            result = client.call(
+                "upload_video", channel="UCone", path=str(video), title="Фильм", **options
+            )
+            assert not result["isError"], result
+            (start,) = [r for r in google.requests if r.method == "POST" and r.url.path == UPLOAD]
+            assert json.loads(start.content)["status"] == expected
+
+
+def test_invalid_visibility_or_schedule_never_starts_upload(google: Google) -> None:
+    assert google.connect().returncode == 0
+    video = google.home / "film.mp4"
+    video.write_bytes(b"film")
+    google.requests.clear()
+    with mcp_client() as client:
+        invalid: list[dict[str, object]] = [
+            {"visibility": "open"},
+            {"visibility": "public", "publish_at": "2099-01-01T12:00:00Z"},
+            {"visibility": "unlisted", "publish_at": "2099-01-01T12:00:00Z"},
+            {"publish_at": "2000-01-01T12:00:00-08:00"},
+            {"publish_at": "2099-01-01T12:00:00"},
+            {"publish_at": "2099-01-01"},
+            {"publish_at": "2099-02-29T00:00:00Z"},
+            {"publish_at": "2099-01-01T00:00:00+02:60"},
+            {"publish_at": "9999-12-31T23:00:00-02:00"},
+            {"publish_at": ""},
+            {"publish_at": 4070908800},
+            {"publish_at": "null"},
+            {"visibility": "public", "publish_at": None},
+        ]
+        for options in invalid:
+            result = client.call(
+                "upload_video", channel="UCone", path=str(video), title="Фильм", **options
+            )
+            assert result["isError"], options
+            assert not any(r.url.path == UPLOAD for r in google.requests), options
+            assert "publish_at" in str(result) or "visibility" in str(result), result
+
+
+def test_schedule_that_expires_while_verifying_category_never_starts_upload(google: Google) -> None:
+    assert google.connect().returncode == 0
+    video = google.home / "film.mp4"
+    video.write_bytes(b"film")
+
+    def slow_categories(request: httpx.Request) -> httpx.Response:
+        time.sleep(0.25)
+        return httpx.Response(200, json={"items": [{"id": "22", "snippet": {"assignable": True}}]})
+
+    google.routes["/youtube/v3/videoCategories"] = slow_categories
+    with mcp_client() as client:
+        soon = datetime.now(UTC) + timedelta(milliseconds=200)
+        result = client.call(
+            "upload_video",
+            channel="UCone",
+            path=str(video),
+            title="Фильм",
+            category_id="22",
+            publish_at=soon.isoformat(),
+        )
+        assert result["isError"] and "publish_at" in str(result)
+    assert not any(r.url.path == UPLOAD for r in google.requests)
 
 
 def test_large_upload_uses_contiguous_chunks_acknowledged_by_youtube(google: Google) -> None:

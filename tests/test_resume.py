@@ -1,5 +1,7 @@
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from threading import Event
 
 import httpx
@@ -86,11 +88,15 @@ def test_resume_rejects_changed_file_parameters_and_channel_before_any_put(googl
         invalid: list[dict[str, object]] = [
             {"operation_id": "../channels"},
             {"operation_id": ""},
+            {"operation_id": "null"},
+            {"operation_id": None},
             {"channel": "UCtwo"},
             {"title": "Другой фильм"},
             {"description": "Новая версия"},
             {"tags": ["обновление"]},
             {"category_id": "22"},
+            {"visibility": "public"},
+            {"publish_at": "2099-01-01T00:00:00Z"},
             {"path": str(copy)},
         ]
         for changes in invalid:
@@ -292,3 +298,33 @@ def test_resume_observes_youtube_retry_after_before_sending_more_data(google: Go
         assert result["structuredContent"]["operation_id"] == args["operation_id"]
     [probe] = [r for r in google.requests if r.url.path == UPLOAD]
     assert not probe.content
+
+
+def test_resume_stops_if_publish_time_passes_during_the_probe(google: Google) -> None:
+    assert google.connect().returncode == 0
+    video = google.home / "film.mp4"
+    video.write_bytes(b"film")
+
+    def paused(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, headers={"Location": SESSION})
+        if request.content:
+            return httpx.Response(308, headers={"Range": "bytes=0-1"})
+        time.sleep(max((deadline - datetime.now(UTC)).total_seconds(), 0))
+        return httpx.Response(308, headers={"Range": "bytes=0-1"})
+
+    google.routes[UPLOAD] = paused
+    with mcp_client() as client:
+        deadline = datetime.now(UTC) + timedelta(seconds=2)
+        args = {
+            "channel": "UCone",
+            "path": str(video),
+            "title": "Фильм",
+            "publish_at": deadline.isoformat(),
+        }
+        error = client.call("upload_video", **args)
+        operation_id = error["structuredContent"]["operation_id"]
+        result = client.call("upload_video", operation_id=operation_id, **args)
+        assert result["isError"] and "publish_at" in str(result) and "YouTube Studio" in str(result)
+    start, first, probe = [r for r in google.requests if r.url.path == UPLOAD]
+    assert start.method == "POST" and first.content == b"film" and not probe.content

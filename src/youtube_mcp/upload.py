@@ -7,12 +7,14 @@ import secrets
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from io import BufferedReader
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal, TypedDict
 
 import httpx
 from mcp.types import CallToolResult, TextContent
+from pydantic import Field
 
 from youtube_mcp import google
 from youtube_mcp.errors import UserError
@@ -24,7 +26,7 @@ UNKNOWN_RESULT = "Результат загрузки неизвестен. Пр
 
 
 class ExpiredUpload(UserError):
-    """The session can no longer be used, even for a status check."""
+    """The session or its publication window has expired."""
 
 
 def check_retry_after(response: httpx.Response) -> None:
@@ -45,6 +47,11 @@ def check_session(response: httpx.Response) -> None:
     google.check_response(response)
 
 
+class VideoMetadata(TypedDict):
+    snippet: dict[str, object]
+    status: dict[str, str]
+
+
 def video_snippet(
     title: str, description: str, tags: list[str] | None, category_id: str | None
 ) -> dict[str, object]:
@@ -63,6 +70,41 @@ def video_snippet(
             raise UserError("Укажите положительный числовой ID категории YouTube.")
         snippet["categoryId"] = category_id
     return snippet
+
+
+def check_schedule(instant: datetime, *, active: bool = False) -> None:
+    if instant <= datetime.now(UTC):
+        if active:
+            raise ExpiredUpload(
+                "Время публикации publish_at уже прошло. Загрузка остановлена. "
+                "Перед новой загрузкой проверьте видео в YouTube Studio."
+            )
+        raise UserError("Укажите в publish_at будущий момент публикации.")
+
+
+def video_status(visibility: str, publish_at: str, *, resume: bool) -> dict[str, str]:
+    status = {"privacyStatus": visibility}
+    if not publish_at:
+        return status
+    if visibility != "private":
+        raise UserError("Для публикации по расписанию оставьте visibility=private.")
+    try:
+        # fromisoformat accepts arbitrary separators and normalizes offsets like +02:60.
+        if not re.fullmatch(
+            r"\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d{1,6})?)?(?:Z|[+-]\d\d:[0-5]\d)",
+            publish_at,
+        ):
+            raise ValueError
+        instant = datetime.fromisoformat(publish_at).astimezone(UTC)
+    except ValueError, OverflowError:
+        raise UserError(
+            "Укажите в publish_at дату, время и часовой пояс, например 2035-07-01T18:00:00+02:00."
+        ) from None
+    # A completed session can still report its ID after the scheduled publication time.
+    if not resume:
+        check_schedule(instant)
+    status["publishAt"] = instant.isoformat().replace("+00:00", "Z")
+    return status
 
 
 def check_category(http: httpx.Client, category_id: str) -> None:
@@ -88,7 +130,7 @@ class VideoFile:
         if info.st_size != self.size or info.st_mtime_ns != self.modified_ns:
             raise UserError("Видеофайл изменился. Проверьте исходное видео.")
 
-    def fingerprint(self, channel_id: str, metadata: dict[str, object]) -> str:
+    def fingerprint(self, channel_id: str, metadata: VideoMetadata) -> str:
         """Bind the session to the verified channel, local source and actual insert request."""
         try:
             source = str(Path(self.file.name).resolve())
@@ -150,9 +192,10 @@ def session_url(location: str) -> httpx.URL:
     raise UserError("YouTube не вернул допустимый адрес загрузки. Файл не отправлен.")
 
 
-def start_upload(
-    http: httpx.Client, metadata: dict[str, object], size: int, mime: str
-) -> httpx.URL:
+def start_upload(http: httpx.Client, metadata: VideoMetadata, size: int, mime: str) -> httpx.URL:
+    # Validation may take time. A past publishAt makes YouTube publish immediately.
+    if publish_at := metadata["status"].get("publishAt"):
+        check_schedule(datetime.fromisoformat(publish_at))
     response = http.post(
         UPLOAD,
         params={"part": "snippet,status", "uploadType": "resumable"},
@@ -177,7 +220,9 @@ def uploaded_id(response: httpx.Response) -> str:
     raise UserError(UNKNOWN_RESULT)
 
 
-def transfer(http: httpx.Client, url: httpx.URL, video: VideoFile, resume: bool) -> str:
+def transfer(
+    http: httpx.Client, url: httpx.URL, video: VideoFile, resume: bool, publish_at: str | None
+) -> str:
     size = video.size
     offset = probe(http, url, size) if resume else 0
     if isinstance(offset, str):
@@ -185,6 +230,8 @@ def transfer(http: httpx.Client, url: httpx.URL, video: VideoFile, resume: bool)
     while offset < size:
         chunk = video.read_chunk(offset)
         end = offset + len(chunk) - 1
+        if publish_at:
+            check_schedule(datetime.fromisoformat(publish_at), active=True)
         try:
             response = http.put(
                 url,
@@ -257,22 +304,30 @@ def upload_video(
     description: str = "",
     tags: list[str] | None = None,
     category_id: str | None = None,
-    operation_id: str | None = None,
+    visibility: Literal["private", "unlisted", "public"] = "private",
+    publish_at: str = Field(default_factory=str, min_length=1),
+    operation_id: str = Field(default_factory=str, min_length=1),
 ) -> Annotated[CallToolResult, dict[str, str]]:
-    """Загрузить локальное видео или Shorts на выбранный канал с доступом private."""
-    metadata: dict[str, object] = {
+    """Загрузить локальное видео или Shorts. По умолчанию доступ private.
+
+    Для публикации по расписанию оставьте visibility=private и укажите в publish_at
+    будущий момент с часовым поясом, например 2035-07-01T18:00:00+02:00.
+    При обрыве повторите вызов с теми же параметрами и полученным operation_id.
+    Если ID неизвестен, вызовите list_pending_uploads для этого канала.
+    """
+    metadata: VideoMetadata = {
         "snippet": video_snippet(title, description, tags, category_id),
-        "status": {"privacyStatus": "private"},
+        "status": video_status(visibility, publish_at, resume=bool(operation_id)),
     }
     with open_video(path) as video, google.verified_channel(channel) as (http, info):
-        if category_id is not None and operation_id is None:
+        if category_id is not None and not operation_id:
             check_category(http, category_id)
-        identifier = secrets.token_hex(16) if operation_id is None else operation_id
+        identifier = operation_id or secrets.token_hex(16)
         channel_id = info["id"]
         with operation_lock(identifier) as entry:
             digest = video.fingerprint(channel_id, metadata)
             pending = PendingUpload(entry, channel_id, title, digest)
-            if operation_id is None:
+            if not operation_id:
                 try:
                     url = start_upload(http, metadata, video.size, video.mime)
                 except httpx.HTTPError, httpx.InvalidURL:
@@ -281,7 +336,9 @@ def upload_video(
             else:
                 url = session_url(pending.restore())
             try:
-                video_id = transfer(http, url, video, operation_id is not None)
+                video_id = transfer(
+                    http, url, video, bool(operation_id), metadata["status"].get("publishAt")
+                )
             except ExpiredUpload as error:
                 raise UserError(f"{error} {pending.discard()}".strip()) from None
             except httpx.HTTPError, httpx.InvalidURL:
