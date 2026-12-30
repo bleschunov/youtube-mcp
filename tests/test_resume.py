@@ -193,6 +193,37 @@ def test_lost_final_response_returns_the_id_from_one_empty_probe(google: Google)
     assert probe.headers["Content-Range"] == "bytes */4" and not probe.content
 
 
+@pytest.mark.parametrize("reject_probe", [False, True])
+def test_rejected_metadata_closes_session_without_advising_resume(
+    google: Google, reject_probe: bool
+) -> None:
+    assert google.connect().returncode == 0
+    credentials = set(google.secrets)
+    video = google.home / "film.mp4"
+    video.write_bytes(b"film")
+
+    def reject(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, headers={"Location": SESSION})
+        if reject_probe and request.content:
+            raise httpx.ReadError("network-canary")
+        error = {"errors": [{"reason": "invalidVideoMetadata"}], "message": SESSION}
+        return httpx.Response(400, json={"error": error})
+
+    google.routes[UPLOAD] = reject
+    with mcp_client() as client:
+        result = client.call("upload_video", channel="UCone", path=str(video), title="Фильм")
+        assert result["isError"] and "параметр" in str(result)
+        assert "operation_id" not in str(result) and "повторите" not in str(result).lower()
+        pending = client.call("list_pending_uploads", channel="UCone")
+        assert pending["structuredContent"]["uploads"] == []
+    assert google.secrets.keys() == credentials
+    assert "canary" not in client.stderr + str(result)
+    requests = [r for r in google.requests if r.url.path == UPLOAD]
+    assert [r.method for r in requests if r.content] == ["POST", "PUT"]
+    assert len(requests) == 2 + int(reject_probe)
+
+
 def test_uncertain_and_expired_sessions_never_start_another_upload(google: Google) -> None:
     args = pause_upload(google)
     pending = set(google.secrets)

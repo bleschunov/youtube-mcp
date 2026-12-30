@@ -1,4 +1,3 @@
-import re
 from typing import Any
 
 import httpx
@@ -34,8 +33,7 @@ def list_videos(channel: str, page_token: str | None = None) -> dict[str, object
 
 def owned_video(http: httpx.Client, channel_id: str, video_id: str, *parts: str) -> dict[str, Any]:
     """Load snippet and any additional parts only for the selected channel's video."""
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", video_id):
-        raise UserError("Укажите один ID видео без ссылки.")
+    google.check_video_id(video_id)
     result = google.api(
         http, "GET", "videos", params={"id": video_id, "part": ",".join(("snippet", *parts))}
     )

@@ -29,8 +29,8 @@ VIDEO_SUFFIXES = (
 ).split()
 
 
-class ExpiredUpload(UserError):
-    """The session or its publication window has expired."""
+class ClosedUpload(UserError):
+    """The upload was rejected or the session or publication window expired."""
 
 
 def check_retry_after(response: httpx.Response) -> None:
@@ -42,8 +42,13 @@ def check_retry_after(response: httpx.Response) -> None:
 
 def check_session(response: httpx.Response) -> None:
     if response.status_code in {404, 410}:
-        raise ExpiredUpload(
+        raise ClosedUpload(
             "Сессия загрузки истекла. Перед новой загрузкой проверьте видео в YouTube Studio."
+        )
+    if response.status_code in {400, 413, 415, 422}:
+        raise ClosedUpload(
+            "YouTube отклонил загрузку. Продолжить эту сессию нельзя. "
+            "Проверьте файл, параметры видео и результат в YouTube Studio."
         )
     if response.is_server_error:
         check_retry_after(response)
@@ -86,7 +91,7 @@ def video_snippet(
 def check_schedule(instant: datetime, *, active: bool = False) -> None:
     if instant <= datetime.now(UTC):
         if active:
-            raise ExpiredUpload(
+            raise ClosedUpload(
                 "Время публикации publish_at уже прошло. Загрузка остановлена. "
                 "Перед новой загрузкой проверьте видео в YouTube Studio."
             )
@@ -243,7 +248,7 @@ def start_upload(
 def uploaded_id(response: httpx.Response) -> str:
     try:
         video_id = response.json()["id"]
-        if isinstance(video_id, str) and re.fullmatch(r"[a-zA-Z0-9_-]+", video_id):
+        if isinstance(video_id, str) and google.RESOURCE_ID.fullmatch(video_id):
             return video_id
     except KeyError, ValueError, TypeError:
         pass
@@ -278,24 +283,23 @@ def transfer(
                 timeout=120,
             )
         except httpx.HTTPError:
+            response = None
+        if response is None or response.is_server_error:
+            if response is not None:
+                check_retry_after(response)
             if end + 1 == size:
                 result = probe(http, url, size)
                 if isinstance(result, str):
                     return result
-            raise
+            if response is None:
+                raise UserError(f"Ошибка сети. {UNKNOWN_RESULT}")
+            break
         if response.status_code == 308:
             check_retry_after(response)
             if response.headers.get("Range") != f"bytes=0-{end}":
                 break
             offset = end + 1
             continue
-        if response.is_server_error:
-            check_retry_after(response)
-            if end + 1 == size:
-                result = probe(http, url, size)
-                if isinstance(result, str):
-                    return result
-            break
         check_session(response)
         if end + 1 == size:
             return uploaded_id(response)
@@ -375,7 +379,7 @@ def upload_video(
                 video_id = transfer(
                     http, url, video, bool(operation_id), metadata["status"].get("publishAt")
                 )
-            except ExpiredUpload as error:
+            except ClosedUpload as error:
                 raise UserError(f"{error} {pending.discard()}".strip()) from None
             except httpx.HTTPError, httpx.InvalidURL:
                 return interrupted(channel_id, identifier, f"Ошибка сети. {UNKNOWN_RESULT}")

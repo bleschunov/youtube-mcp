@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,12 +17,18 @@ from youtube_mcp.errors import UserError
 DATA_API = "https://youtube.googleapis.com/youtube/v3/"
 THUMBNAILS = "https://youtube.googleapis.com/upload/youtube/v3/thumbnails/set"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
+RESOURCE_ID = re.compile(r"[A-Za-z0-9_-]+")
 VIDEO_NOT_FOUND = "Видео не найдено. Проверьте ID видео и доступ к нему на канале."
 SCOPES = [
     "https://www.googleapis.com/auth/youtube.force-ssl",
     "https://www.googleapis.com/auth/youtube.readonly",
     "https://www.googleapis.com/auth/yt-analytics.readonly",
 ]
+
+
+def check_video_id(video_id: str) -> None:
+    if not RESOURCE_ID.fullmatch(video_id):
+        raise UserError("Укажите один ID видео без ссылки.")
 
 
 def check_response(response: httpx.Response) -> None:

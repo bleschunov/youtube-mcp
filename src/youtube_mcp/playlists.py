@@ -1,4 +1,3 @@
-import re
 from typing import Literal
 
 from youtube_mcp import google
@@ -53,10 +52,9 @@ def create_playlist(
 
 def add_video_to_playlist(channel: str, playlist_id: str, video_id: str) -> dict[str, str]:
     """Добавить видео по ID в плейлист выбранного канала и вернуть ID нового элемента."""
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", playlist_id):
+    if not google.RESOURCE_ID.fullmatch(playlist_id):
         raise UserError("Укажите один ID плейлиста без ссылки.")
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", video_id):
-        raise UserError("Укажите один ID видео без ссылки.")
+    google.check_video_id(video_id)
     with google.verified_channel(channel) as (http, info):
         page = google.api(http, "GET", "playlists", params={"id": playlist_id, "part": "snippet"})
         playlists = page.get("items", [])
