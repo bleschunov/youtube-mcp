@@ -1,4 +1,5 @@
 import json
+import tomllib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -8,13 +9,14 @@ import keyring
 from filelock import FileLock
 from keyring.backend import KeyringBackend
 from keyring.backends.chainer import ChainerBackend
-from platformdirs import user_data_path
+from platformdirs import user_config_path, user_data_path
 
 from youtube_mcp.errors import UserError
 
 APP = "bleschunov-youtube-mcp"
 DATA = user_data_path(APP, appauthor=False)
 CHANNELS = DATA / "channels.json"
+CONFIG = user_config_path(APP, appauthor=False) / "config.toml"
 
 
 @contextmanager
@@ -49,6 +51,35 @@ def channels() -> dict[str, str]:
         return {}
     result: dict[str, str] = json.loads(CHANNELS.read_text(encoding="utf-8"))
     return result
+
+
+def aliases() -> dict[str, str]:
+    try:
+        with CONFIG.open("rb") as file:
+            result = tomllib.load(file).get("aliases", {})
+        if not isinstance(result, dict) or not all(
+            isinstance(name, str) and name.strip() for name in result.values()
+        ):
+            raise ValueError
+        return result
+    except FileNotFoundError:
+        return {}
+    except OSError, ValueError:
+        raise UserError(
+            "Проверьте config.toml. В [aliases] укажите для каждого ID непустой псевдоним."
+        ) from None
+
+
+def resolve_channel(channel: str) -> str:
+    connected = channels()
+    matches = {channel_id for channel_id, name in aliases().items() if name == channel}
+    if channel in connected:
+        matches.add(channel)
+    if len(matches) > 1:
+        raise UserError("Неоднозначный выбор. Исправьте псевдонимы в config.toml.")
+    if not matches or not matches.issubset(connected):
+        raise UserError("Укажите ID или псевдоним канала из list_channels.")
+    return matches.pop()
 
 
 def save_channel(channel_id: str, title: str, credentials: str) -> None:

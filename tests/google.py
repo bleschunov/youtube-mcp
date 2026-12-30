@@ -23,6 +23,7 @@ class Google:
         self.locked = False
         self.expires_in = 3600
         self.revoked: set[str] = set()
+        self.identities: dict[str, str] = {}
         self.routes: dict[str, Callable[[httpx.Request], httpx.Response]] = {}
 
     def connect(
@@ -99,7 +100,7 @@ class Google:
                 },
             )
         if url.path == "/youtube/v3/channels":
-            channel = request.headers["Authorization"].split("-canary-")[-1]
+            channel = self.channel_id(request)
             return httpx.Response(
                 200,
                 json={
@@ -113,6 +114,10 @@ class Google:
                 },
             )
         return httpx.Response(404)
+
+    def channel_id(self, request: httpx.Request) -> str:
+        channel = request.headers["Authorization"].split("-canary-")[-1]
+        return self.identities.get(channel, channel)
 
 
 def serve(google: Google) -> HTTPServer:

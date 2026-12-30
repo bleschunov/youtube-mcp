@@ -1,4 +1,6 @@
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -130,7 +132,7 @@ def authorized(channel_id: str) -> httpx.Client:
     with state.channels_lock():
         value = state.get_secret(name)
         if not value:
-            raise UserError("Подключите канал через connect.")
+            raise UserError(f"Подключите канал {channel_id} через connect.")
         try:
             credentials = Credentials.from_authorized_user_info(json.loads(value))  # type: ignore[no-untyped-call]
             if not credentials.valid:
@@ -141,8 +143,23 @@ def authorized(channel_id: str) -> httpx.Client:
         except UserError:
             raise
         except Exception:
-            raise UserError("Доступ отозван или истёк. Повторите connect для канала.") from None
+            raise UserError(
+                f"Доступ отозван или истёк. Повторите connect для канала {channel_id}."
+            ) from None
     return httpx.Client(
         base_url=DATA_API,
         headers={"Authorization": f"Bearer {credentials.token}"},
     )
+
+
+@contextmanager
+def verified_channel(channel: str) -> Iterator[tuple[httpx.Client, dict[str, str]]]:
+    """Verify the selected ID with the same credentials used for this operation."""
+    channel_id = state.resolve_channel(channel)
+    with authorized(channel_id) as http:
+        info = mine(http)
+        if info["id"] != channel_id:
+            raise UserError(
+                f"Google вернул другой канал. Повторите connect и выберите канал {channel_id}."
+            )
+        yield http, info

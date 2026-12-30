@@ -2,18 +2,25 @@ from mcp.server.fastmcp import FastMCP
 
 from youtube_mcp import google, state
 
-mcp = FastMCP("bleschunov-youtube-mcp", log_level="WARNING")
 
-
-@mcp.tool()
 def list_channels() -> dict[str, list[dict[str, str]]]:
-    """Показать подключённые каналы YouTube."""
-    return {"channels": [{"id": key, "title": title} for key, title in state.channels().items()]}
+    """Показать ID, названия и локальные псевдонимы подключённых каналов YouTube."""
+    aliases = state.aliases()
+    channels = []
+    for channel_id, title in state.channels().items():
+        item = {"id": channel_id, "title": title}
+        if channel_id in aliases:
+            item["alias"] = aliases[channel_id]
+        channels.append(item)
+    return {"channels": channels}
 
 
-@mcp.tool()
 def check_channel(channel: str) -> dict[str, str]:
-    """Проверить доступ к каналу по его YouTube ID."""
-    with google.authorized(channel) as http:
-        info = google.mine(http)
-    return {"id": info["id"], "title": info["title"]}
+    """Проверить доступ через Google по YouTube ID или локальному псевдониму канала."""
+    with google.verified_channel(channel) as (_, info):
+        return {"id": info["id"], "title": info["title"]}
+
+
+mcp = FastMCP("bleschunov-youtube-mcp", log_level="WARNING")
+mcp.add_tool(list_channels)
+mcp.add_tool(check_channel)
