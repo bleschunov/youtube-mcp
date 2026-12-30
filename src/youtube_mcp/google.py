@@ -1,0 +1,148 @@
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+from google.auth.exceptions import TransportError
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow  # type: ignore[import-untyped]
+
+from youtube_mcp import state
+from youtube_mcp.errors import UserError
+
+DATA_API = "https://youtube.googleapis.com/youtube/v3/"
+TOKEN_URL = "https://oauth2.googleapis.com/token"
+SCOPES = [
+    "https://www.googleapis.com/auth/youtube.force-ssl",
+    "https://www.googleapis.com/auth/youtube.readonly",
+    "https://www.googleapis.com/auth/yt-analytics.readonly",
+]
+
+
+def check_response(response: httpx.Response) -> None:
+    """Translate API failures without echoing URLs, headers, or response bodies."""
+    if response.is_success:
+        return
+    try:
+        reason = response.json()["error"]["errors"][0]["reason"]
+    except ValueError, KeyError, TypeError, IndexError:
+        reason = None
+    if response.status_code == 401:
+        raise UserError("Авторизация недействительна. Повторите connect для канала.")
+    if response.status_code == 429 or reason in (
+        "quotaExceeded",
+        "dailyLimitExceeded",
+        "rateLimitExceeded",
+        "userRateLimitExceeded",
+    ):
+        raise UserError("Исчерпана квота YouTube. Проверьте лимиты проекта в Google Cloud.")
+    if response.status_code == 403:
+        raise UserError("Недостаточно прав. Проверьте разрешения канала и включённые API.")
+    raise UserError("Ошибка YouTube. Проверьте параметры и результат операции.")
+
+
+def api(http: httpx.Client, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+    try:
+        response = http.request(method, path, **kwargs)
+    except httpx.HTTPError:
+        raise UserError("Ошибка сети. Проверьте соединение и результат операции.") from None
+    check_response(response)
+    try:
+        result = response.json()
+        if isinstance(result, dict):
+            return result
+    except ValueError:
+        pass
+    raise UserError("Некорректный ответ YouTube. Проверьте результат операции.")
+
+
+def mine(http: httpx.Client) -> dict[str, str]:
+    result = api(
+        http, "GET", "channels", params={"mine": "true", "part": "id,snippet,contentDetails"}
+    )
+    items = result.get("items", [])
+    if (
+        len(items) != 1
+        or result.get("nextPageToken")
+        or result.get("pageInfo", {}).get("totalResults", 1) != 1
+        or not items[0].get("id")
+    ):
+        raise UserError("Повторите connect и выберите ровно один канал YouTube.")
+    item = items[0]
+    return {
+        "id": item["id"],
+        "title": item["snippet"]["title"],
+        "uploads": item.get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads", ""),
+    }
+
+
+def desktop_client(path: Path | None) -> dict[str, str]:
+    try:
+        if path:
+            raw = json.loads(path.read_text(encoding="utf-8"))["installed"]
+        else:
+            raw = json.loads(state.get_secret("desktop") or "{}")
+        if not all(isinstance(raw[k], str) and raw[k] for k in ("client_id", "client_secret")):
+            raise ValueError
+        return {
+            "client_id": raw["client_id"],
+            "client_secret": raw["client_secret"],
+            "auth_uri": "https://accounts.google.com/o/oauth2/v2/auth",
+            "token_uri": TOKEN_URL,
+        }
+    except OSError, ValueError, TypeError, KeyError:
+        raise UserError("Укажите JSON клиента Google OAuth Desktop после connect.") from None
+
+
+def connect_channel(path: Path | None) -> dict[str, str]:
+    client = desktop_client(path)
+    try:
+        flow = InstalledAppFlow.from_client_config(
+            {"installed": client}, scopes=SCOPES, autogenerate_code_verifier=True
+        )
+        credentials = flow.run_local_server(
+            host="127.0.0.1",
+            port=0,
+            timeout_seconds=180,
+            prompt="consent select_account",
+            authorization_prompt_message=None,
+            success_message="Ответ Google получен. Вернитесь в терминал.",
+        )
+    except Exception:
+        raise UserError(
+            "Авторизация не завершена. Проверьте браузер, повторите connect "
+            "и предоставьте все запрошенные разрешения."
+        ) from None
+    if not credentials.refresh_token or not set(SCOPES).issubset(credentials.granted_scopes or ()):
+        raise UserError("Повторите connect и предоставьте все запрошенные разрешения.")
+    headers = {"Authorization": f"Bearer {credentials.token}"}
+    with httpx.Client(base_url=DATA_API, headers=headers) as http:
+        channel = mine(http)
+    if path:
+        state.set_secret("desktop", json.dumps(client))
+    state.save_channel(channel["id"], channel["title"], credentials.to_json())
+    return channel
+
+
+def authorized(channel_id: str) -> httpx.Client:
+    name = f"channel:{channel_id}"
+    with state.channels_lock():
+        value = state.get_secret(name)
+        if not value:
+            raise UserError("Подключите канал через connect.")
+        try:
+            credentials = Credentials.from_authorized_user_info(json.loads(value))  # type: ignore[no-untyped-call]
+            if not credentials.valid:
+                credentials.refresh(Request())
+                state.set_secret(name, credentials.to_json())
+        except TransportError:
+            raise UserError("Ошибка сети. Проверьте соединение с Google.") from None
+        except UserError:
+            raise
+        except Exception:
+            raise UserError("Доступ отозван или истёк. Повторите connect для канала.") from None
+    return httpx.Client(
+        base_url=DATA_API,
+        headers={"Authorization": f"Bearer {credentials.token}"},
+    )
