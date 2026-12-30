@@ -14,6 +14,7 @@ from youtube_mcp import state
 from youtube_mcp.errors import UserError
 
 DATA_API = "https://youtube.googleapis.com/youtube/v3/"
+THUMBNAILS = "https://youtube.googleapis.com/upload/youtube/v3/thumbnails/set"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 VIDEO_NOT_FOUND = "Видео не найдено. Проверьте ID видео и доступ к нему на канале."
 SCOPES = [
@@ -35,6 +36,10 @@ def check_response(response: httpx.Response) -> None:
         raise UserError("Авторизация недействительна. Повторите connect для канала.")
     if reason == "uploadLimitExceeded":
         raise UserError("Исчерпан дневной лимит загрузок канала. Повторите попытку позже.")
+    if reason == "uploadRateLimitExceeded":
+        raise UserError("Слишком много загрузок обложек. Повторите попытку позже.")
+    if reason == "invalidImage":
+        raise UserError("Проверьте JPEG или PNG. Для видео категории Movies лимит — 2 МиБ.")
     if response.status_code == 429 or reason in (
         "quotaExceeded",
         "dailyLimitExceeded",
@@ -43,6 +48,11 @@ def check_response(response: httpx.Response) -> None:
     ):
         raise UserError("Исчерпана квота YouTube. Проверьте лимиты проекта в Google Cloud.")
     if response.status_code == 403:
+        if response.url.path == httpx.URL(THUMBNAILS).path and reason == "forbidden":
+            raise UserError(
+                "YouTube запретил замену обложки. Проверьте доступ к своим обложкам "
+                "на канале и наличие A/B-теста видео в YouTube Studio."
+            )
         raise UserError("Недостаточно прав. Проверьте разрешения канала и включённые API.")
     if reason == "videoNotFound":
         raise UserError(VIDEO_NOT_FOUND)
