@@ -3,10 +3,12 @@ import os
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Literal, TypedDict
 
 import httpx
+from pydantic import Field
 
 from youtube_mcp import google
 from youtube_mcp.errors import UserError
@@ -14,6 +16,11 @@ from youtube_mcp.errors import UserError
 UPLOAD = "https://youtube.googleapis.com/upload/youtube/v3/videos"
 CHUNK_SIZE = 8 * 1024 * 1024
 UNKNOWN_RESULT = "Результат загрузки неизвестен. Проверьте видео в YouTube Studio."
+
+
+class VideoMetadata(TypedDict):
+    snippet: dict[str, object]
+    status: dict[str, str]
 
 
 def video_snippet(
@@ -34,6 +41,34 @@ def video_snippet(
             raise UserError("Укажите положительный числовой ID категории YouTube.")
         snippet["categoryId"] = category_id
     return snippet
+
+
+def check_schedule(instant: datetime) -> None:
+    if instant <= datetime.now(UTC):
+        raise UserError("Укажите в publish_at будущий момент публикации.")
+
+
+def video_status(visibility: str, publish_at: str) -> dict[str, str]:
+    status = {"privacyStatus": visibility}
+    if not publish_at:
+        return status
+    if visibility != "private":
+        raise UserError("Для публикации по расписанию оставьте visibility=private.")
+    try:
+        # fromisoformat accepts arbitrary separators and normalizes offsets like +02:60.
+        if not re.fullmatch(
+            r"\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d{1,6})?)?(?:Z|[+-]\d\d:[0-5]\d)",
+            publish_at,
+        ):
+            raise ValueError
+        instant = datetime.fromisoformat(publish_at).astimezone(UTC)
+    except ValueError, OverflowError:
+        raise UserError(
+            "Укажите в publish_at дату, время и часовой пояс, например 2035-07-01T18:00:00+02:00."
+        ) from None
+    check_schedule(instant)
+    status["publishAt"] = instant.isoformat().replace("+00:00", "Z")
+    return status
 
 
 def check_category(http: httpx.Client, category_id: str) -> None:
@@ -85,9 +120,10 @@ def session_url(location: str) -> httpx.URL:
     raise UserError("YouTube не вернул допустимый адрес загрузки. Файл не отправлен.")
 
 
-def start_upload(
-    http: httpx.Client, metadata: dict[str, object], size: int, mime: str
-) -> httpx.URL:
+def start_upload(http: httpx.Client, metadata: VideoMetadata, size: int, mime: str) -> httpx.URL:
+    # Validation may take time. A past publishAt makes YouTube publish immediately.
+    if publish_at := metadata["status"].get("publishAt"):
+        check_schedule(datetime.fromisoformat(publish_at))
     response = http.post(
         UPLOAD,
         params={"part": "snippet,status", "uploadType": "resumable"},
@@ -150,11 +186,17 @@ def upload_video(
     description: str = "",
     tags: list[str] | None = None,
     category_id: str | None = None,
+    visibility: Literal["private", "unlisted", "public"] = "private",
+    publish_at: str = Field(default_factory=str, min_length=1),
 ) -> dict[str, str]:
-    """Загрузить локальное видео или Shorts на выбранный канал с доступом private."""
-    metadata: dict[str, object] = {
+    """Загрузить локальное видео или Shorts. По умолчанию доступ private.
+
+    Для публикации по расписанию оставьте visibility=private и укажите в publish_at
+    будущий момент с часовым поясом, например 2035-07-01T18:00:00+02:00.
+    """
+    metadata: VideoMetadata = {
         "snippet": video_snippet(title, description, tags, category_id),
-        "status": {"privacyStatus": "private"},
+        "status": video_status(visibility, publish_at),
     }
     with open_video(path) as (file, size, mime), google.verified_channel(channel) as (http, info):
         if category_id is not None:
