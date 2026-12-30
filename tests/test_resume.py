@@ -1,0 +1,294 @@
+import os
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
+import httpx
+
+from tests.client import mcp_client
+from tests.google import Google
+from tests.test_upload import SESSION, UPLOAD
+
+
+def test_restart_resumes_at_googles_offset_in_the_middle_of_a_chunk(google: Google) -> None:
+    assert google.connect().returncode == 0
+    video = google.home / "film.mp4"
+    video.write_bytes(b"film-data")
+    args = {"channel": "UCone", "path": str(video), "title": "Фильм"}
+
+    def interrupted(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, headers={"Location": SESSION})
+        raise httpx.ReadError("network-canary")
+
+    google.routes[UPLOAD] = interrupted
+    with mcp_client() as client:
+        error = client.call("upload_video", **args)
+        assert error["isError"]
+        operation = error["structuredContent"]
+        assert operation["channel_id"] == "UCone"
+        operation_id = operation["operation_id"]
+        assert operation_id and operation_id in error["content"][0]["text"]
+    assert "canary" not in str(error) + client.stderr
+    assert SESSION.encode() in google.secrets.values()
+    for path in google.home.rglob("*"):
+        if path.is_file():
+            assert b"canary" not in path.read_bytes()
+
+    def resumed(request: httpx.Request) -> httpx.Response:
+        if not request.content:
+            return httpx.Response(308, headers={"Range": "bytes=0-2"})
+        return httpx.Response(201, json={"id": "video-id"})
+
+    google.routes[UPLOAD] = resumed
+    with mcp_client() as client:
+        result = client.call("upload_video", operation_id=operation_id, **args)
+        assert not result["isError"], result
+        assert result["structuredContent"] == {"channel_id": "UCone", "video_id": "video-id"}
+    assert "canary" not in str(result) + client.stderr
+    assert SESSION.encode() not in google.secrets.values()
+    start, first, lost_probe, probe, tail = [r for r in google.requests if r.url.path == UPLOAD]
+    assert not lost_probe.content
+    assert start.method == "POST" and first.content == video.read_bytes()
+    for request in (probe, tail):
+        assert request.method == "PUT" and str(request.url) == SESSION
+        assert request.headers["Authorization"] == "Bearer access-canary-UCone"
+    assert probe.headers["Content-Range"] == "bytes */9"
+    assert probe.headers["Content-Length"] == "0" and probe.content == b""
+    assert tail.headers["Content-Range"] == "bytes 3-8/9"
+    assert tail.content == b"m-data"
+
+
+def pause_upload(google: Google) -> dict[str, str]:
+    assert google.connect().returncode == 0
+    video = google.home / "film.mp4"
+    video.write_bytes(b"film")
+    args = {"channel": "UCone", "path": str(video), "title": "Фильм"}
+
+    def interrupted(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, headers={"Location": SESSION})
+        raise httpx.ReadError("network-canary")
+
+    google.routes[UPLOAD] = interrupted
+    with mcp_client() as client:
+        error = client.call("upload_video", **args)
+        assert error["isError"]
+        return {**args, "operation_id": error["structuredContent"]["operation_id"]}
+
+
+def test_resume_rejects_changed_file_parameters_and_channel_before_any_put(google: Google) -> None:
+    args = pause_upload(google)
+    assert google.connect("UCtwo", reuse=True).returncode == 0
+    copy = google.home / "copy.mp4"
+    copy.write_bytes(b"film")
+    google.requests.clear()
+    with mcp_client() as client:
+        invalid: list[dict[str, object]] = [
+            {"operation_id": "../channels"},
+            {"operation_id": ""},
+            {"channel": "UCtwo"},
+            {"title": "Другой фильм"},
+            {"description": "Новая версия"},
+            {"tags": ["обновление"]},
+            {"category_id": "22"},
+            {"path": str(copy)},
+        ]
+        for changes in invalid:
+            error = client.call("upload_video", **(args | changes))
+            assert error["isError"] and "canary" not in str(error)
+            assert all(r.method == "GET" for r in google.requests), changes
+        google.identities["UCone"] = "UCtwo"
+        error = client.call("upload_video", **args)
+        assert error["isError"] and "connect" in str(error)
+        google.identities.clear()
+        video = google.home / "film.mp4"
+        original = video.stat()
+        video.write_bytes(b"edit")
+        os.utime(video, ns=(original.st_atime_ns, original.st_mtime_ns))
+        error = client.call("upload_video", **args)
+        assert error["isError"] and "файл" in str(error)
+    assert all(r.method == "GET" for r in google.requests)
+    assert "canary" not in client.stderr
+
+
+def test_recover_id_for_one_channel_after_kill_and_confirm_completed_upload(google: Google) -> None:
+    assert google.connect().returncode == 0
+    assert google.connect("UCtwo", reuse=True).returncode == 0
+    video = google.home / "film.mp4"
+    video.write_bytes(b"film")
+    args = {"channel": "UCone", "path": str(video), "title": "Фильм"}
+    sent = Event()
+    killed = Event()
+
+    def lost(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, headers={"Location": SESSION})
+        if request.content:
+            sent.set()
+            killed.wait(10)
+            raise httpx.ReadError("network-canary")
+        return httpx.Response(201, json={"id": "published"})
+
+    google.routes[UPLOAD] = lost
+    try:
+        with mcp_client(kill_on_exit=True) as client:
+            client.send(
+                {
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "upload_video", "arguments": args},
+                }
+            )
+            assert sent.wait(5)
+    finally:
+        killed.set()
+    with mcp_client() as client:
+        pending = client.call("list_pending_uploads", channel="UCone")
+        assert not pending["isError"] and "canary" not in str(pending)
+        [entry] = pending["structuredContent"]["uploads"]
+        assert entry["title"] == "Фильм"
+        other = client.call("list_pending_uploads", channel="UCtwo")
+        assert other["structuredContent"]["uploads"] == []
+        result = client.call("upload_video", **args, operation_id=entry["operation_id"])
+        assert result["structuredContent"] == {"channel_id": "UCone", "video_id": "published"}
+        assert client.call("list_pending_uploads", channel="UCone")["structuredContent"] == {
+            "channel_id": "UCone",
+            "uploads": [],
+        }
+    assert [r.method for r in google.requests if r.url.path == UPLOAD] == ["POST", "PUT", "PUT"]
+    assert "canary" not in client.stderr
+
+
+def test_lost_final_response_returns_the_id_from_one_empty_probe(google: Google) -> None:
+    assert google.connect().returncode == 0
+    video = google.home / "film.mp4"
+    video.write_bytes(b"film")
+
+    def completed(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, headers={"Location": SESSION})
+        if request.content:
+            raise httpx.ReadError("network-canary")
+        return httpx.Response(201, json={"id": "video-id"})
+
+    google.routes[UPLOAD] = completed
+    with mcp_client() as client:
+        result = client.call("upload_video", channel="UCone", path=str(video), title="Фильм")
+        assert not result["isError"], result
+        assert result["structuredContent"] == {"channel_id": "UCone", "video_id": "video-id"}
+    assert "canary" not in str(result) + client.stderr
+    assert SESSION.encode() not in google.secrets.values()
+    start, first, probe = [r for r in google.requests if r.url.path == UPLOAD]
+    assert start.method == "POST" and first.content == b"film"
+    assert probe.method == "PUT" and str(probe.url) == SESSION
+    assert probe.headers["Content-Range"] == "bytes */4" and not probe.content
+
+
+def test_uncertain_and_expired_sessions_never_start_another_upload(google: Google) -> None:
+    args = pause_upload(google)
+    google.requests.clear()
+
+    def status(request: httpx.Request) -> httpx.Response:
+        return response
+
+    google.routes[UPLOAD] = status
+    with mcp_client() as client:
+        for response in [
+            httpx.Response(308, headers={"Range": "bytes=1-2"}),
+            httpx.Response(308, headers={"Range": "bytes=0-3"}),
+            httpx.Response(308, headers={"Range": "bytes=0-4"}),
+            httpx.Response(200, json={"id": SESSION}),
+            httpx.Response(503, text=SESSION),
+        ]:
+            result = client.call("upload_video", **args)
+            assert result["isError"] and "YouTube Studio" in str(result), response
+            assert result["structuredContent"]["operation_id"] == args["operation_id"]
+            assert "canary" not in str(result)
+        response = httpx.Response(404, text=SESSION)
+        result = client.call("upload_video", **args)
+        assert result["isError"] and "истек" in str(result) and "YouTube Studio" in str(result)
+        assert "canary" not in str(result)
+        assert SESSION.encode() not in google.secrets.values()
+        assert client.call("upload_video", **args)["isError"]
+    requests = [r for r in google.requests if r.url.path == UPLOAD]
+    assert len(requests) == 6
+    assert all(r.method == "PUT" and not r.content and str(r.url) == SESSION for r in requests)
+    assert "canary" not in client.stderr
+
+
+def test_only_one_process_can_check_and_resume_the_same_session(google: Google) -> None:
+    args = pause_upload(google)
+    google.requests.clear()
+    probing, release = Event(), Event()
+
+    def resume(request: httpx.Request) -> httpx.Response:
+        if not request.content:
+            probing.set()
+            release.wait(5)
+            return httpx.Response(308)
+        return httpx.Response(201, json={"id": "video-id"})
+
+    google.routes[UPLOAD] = resume
+    with mcp_client() as first, mcp_client() as second, ThreadPoolExecutor() as pool:
+        future = pool.submit(first.call, "upload_video", **args)
+        try:
+            assert probing.wait(5)
+            conflict = second.call("upload_video", **args)
+            assert conflict["isError"] and "уже" in str(conflict)
+        finally:
+            release.set()
+        result = future.result(timeout=5)
+        assert result["structuredContent"]["video_id"] == "video-id"
+    probe, upload = [r for r in google.requests if r.url.path == UPLOAD]
+    assert probe.content == b"" and upload.content == b"film"
+
+
+def test_resume_rechecks_file_if_rewritten_while_querying_offset(google: Google) -> None:
+    args = pause_upload(google)
+    google.requests.clear()
+
+    def changed(request: httpx.Request) -> httpx.Response:
+        (google.home / "film.mp4").write_bytes(b"edit")
+        return httpx.Response(308, headers={"Range": "bytes=0-1"})
+
+    google.routes[UPLOAD] = changed
+    with mcp_client() as client:
+        result = client.call("upload_video", **args)
+        assert result["isError"] and "файл" in str(result)
+    [probe] = [r for r in google.requests if r.url.path == UPLOAD]
+    assert not probe.content
+
+
+def test_cleanup_failure_preserves_confirmed_video_id(google: Google) -> None:
+    args = pause_upload(google)
+
+    def finished(request: httpx.Request) -> httpx.Response:
+        google.locked = True
+        return httpx.Response(201, json={"id": "done"})
+
+    google.routes[UPLOAD] = finished
+    with mcp_client() as client:
+        result = client.call("upload_video", **args)
+        assert not result["isError"] and result["structuredContent"]["video_id"] == "done"
+        assert "keyring" in str(result) and "canary" not in str(result)
+        assert (
+            client.call("list_pending_uploads", channel="UCone")["structuredContent"]["uploads"]
+            == []
+        )
+    assert "canary" not in client.stderr
+
+
+def test_resume_observes_youtube_retry_after_before_sending_more_data(google: Google) -> None:
+    args = pause_upload(google)
+    google.requests.clear()
+
+    def retry_later(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(308, headers={"Retry-After": "60"})
+
+    google.routes[UPLOAD] = retry_later
+    with mcp_client() as client:
+        result = client.call("upload_video", **args)
+        assert result["isError"] and "позже" in str(result)
+        assert result["structuredContent"]["operation_id"] == args["operation_id"]
+    [probe] = [r for r in google.requests if r.url.path == UPLOAD]
+    assert not probe.content

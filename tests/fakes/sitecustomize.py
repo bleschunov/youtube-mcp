@@ -58,9 +58,9 @@ def exchange(request: requests.PreparedRequest, **kwargs: object) -> requests.Re
     return result
 
 
-def password(service: str, name: str, value: str | None = None) -> str | None:
+def password(method: str, service: str, name: str, value: str | None = None) -> str | None:
     url = "https://keyring.test/?" + urlencode({"service": service, "name": name})
-    response = relay(httpx.Request("GET" if value is None else "PUT", url, content=value))
+    response = relay(httpx.Request(method, url, content=value))
     if response.status_code == 403:
         raise keyring.errors.KeyringLocked("keyring-canary")
     return response.text or None
@@ -76,10 +76,13 @@ class TestKeyring(KeyringBackend):
     __module__ = "keyring.backends.SecretService"
 
     def get_password(self, service: str, username: str) -> str | None:
-        return password(service, username)
+        return password("GET", service, username)
 
     def set_password(self, service: str, username: str, password_value: str) -> None:
-        password(service, username, password_value)
+        password("PUT", service, username, password_value)
+
+    def delete_password(self, service: str, username: str) -> None:
+        password("DELETE", service, username)
 
 
 keyring.set_keyring(TestKeyring())  # type: ignore[no-untyped-call]
