@@ -99,6 +99,11 @@ class Google:
                     "scope": self.scope,
                 },
             )
+        if url.path == "/youtube/v3/videoCategories":
+            category = {"id": "22", "snippet": {"assignable": True}}
+            return httpx.Response(
+                200, json={"items": [category] if url.params["id"] == "22" else []}
+            )
         if url.path == "/youtube/v3/channels":
             channel = self.channel_id(request)
             return httpx.Response(

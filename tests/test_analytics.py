@@ -16,6 +16,60 @@ COLUMNS = [
 HEADERS = [{"name": name, "columnType": "METRIC", "dataType": "INTEGER"} for name in COLUMNS]
 
 
+def test_video_from_another_channel_is_rejected_before_requesting_analytics(google: Google) -> None:
+    assert google.connect().returncode == 0
+    video = {"id": "abcdefghijk", "snippet": {"channelId": "UCother"}}
+    google.routes["/youtube/v3/videos"] = lambda _: httpx.Response(200, json={"items": [video]})
+    with mcp_client() as client:
+        result = client.call(
+            "get_analytics",
+            channel="UCone",
+            video_id="abcdefghijk",
+            start_date="2025-01-01",
+            end_date="2025-01-31",
+        )
+        assert result["isError"], result
+        assert "канал" in result["content"][0]["text"]
+    assert not any(r.url.path == "/v2/reports" for r in google.requests)
+
+
+def test_video_filter_applies_to_one_report_only(google: Google) -> None:
+    assert google.connect().returncode == 0
+    video = {"id": "abcdefghijk", "snippet": {"channelId": "UCone"}}
+    google.routes["/youtube/v3/videos"] = lambda _: httpx.Response(200, json={"items": [video]})
+
+    def report(request: httpx.Request) -> httpx.Response:
+        row = [9, 750, 1, 90, 7, 500, 4]
+        if request.url.params.get("filters") == "video==abcdefghijk":
+            row = [3, 100, 0, 60, 2, 100, 1]
+        return httpx.Response(200, json={"columnHeaders": HEADERS, "rows": [row]})
+
+    google.routes["/v2/reports"] = report
+    period = {"channel": "UCone", "start_date": "2025-01-01", "end_date": "2025-01-31"}
+    with mcp_client() as client:
+        result = client.call("get_analytics", **period, video_id="abcdefghijk")
+        filtered = result["structuredContent"]
+        channel = client.call("get_analytics", **period)["structuredContent"]
+    assert filtered["channel_id"] == "UCone"
+    assert filtered["video_id"] == "abcdefghijk"
+    assert filtered["metrics"] == {
+        "views": 100,
+        "estimatedMinutesWatched": 100,
+        "averageViewDuration": 60,
+        "likes": 3,
+        "comments": 2,
+        "subscribersGained": 1,
+        "subscribersLost": 0,
+    }
+    assert channel["metrics"]["views"] == 500
+    assert filtered["metrics"].keys() == channel["metrics"].keys()
+    assert filtered["units"] == channel["units"]
+    assert channel["video_id"] is None
+    by_video, by_channel = [r.url.params for r in google.requests if r.url.path == "/v2/reports"]
+    assert "filters" not in by_channel
+    assert dict(by_video) == {**by_channel, "filters": "video==abcdefghijk"}
+
+
 def test_one_day_channel_report_matches_values_by_column_name(google: Google) -> None:
     assert google.connect().returncode == 0
     google.routes["/v2/reports"] = lambda request: httpx.Response(
@@ -70,8 +124,14 @@ def test_invalid_calendar_range_stops_before_requesting_analytics(google: Google
     assert not any(r.url.path == "/v2/reports" for r in google.requests)
 
 
-def test_no_rows_is_an_empty_report_but_zeroes_are_data(google: Google) -> None:
+@pytest.mark.parametrize("video_id", [None, "abcdefghijk"])
+def test_no_rows_is_an_empty_report_but_zeroes_are_data(
+    google: Google, video_id: str | None
+) -> None:
     assert google.connect().returncode == 0
+    if video_id is not None:
+        video = {"id": video_id, "snippet": {"channelId": "UCone"}}
+        google.routes["/youtube/v3/videos"] = lambda _: httpx.Response(200, json={"items": [video]})
     table: dict[str, object] = {"columnHeaders": HEADERS}
     google.routes["/v2/reports"] = lambda request: httpx.Response(200, json=table)
     with mcp_client() as client:
@@ -79,14 +139,16 @@ def test_no_rows_is_an_empty_report_but_zeroes_are_data(google: Google) -> None:
         for include_rows in (False, True):
             if include_rows:
                 table["rows"] = []
-            result = client.call("get_analytics", **period)
+            result = client.call("get_analytics", **period, video_id=video_id)
             assert not result["isError"], result
             report = result["structuredContent"]
             assert report["empty"] is True and report["metrics"] is None
+            assert report["video_id"] == video_id
             assert report["start_date"] == "2025-01-01" and report["end_date"] == "2025-01-31"
         table["rows"] = [[0, 0, 0, 0, 0, 0, 0]]
-        report = client.call("get_analytics", **period)["structuredContent"]
+        report = client.call("get_analytics", **period, video_id=video_id)["structuredContent"]
         assert report["empty"] is False
+        assert report["video_id"] == video_id
         assert report["metrics"] == dict.fromkeys(COLUMNS, 0)
 
 
