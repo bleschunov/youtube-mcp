@@ -95,7 +95,9 @@ class PendingUpload:
         try:
             state.delete_secret(self.key)
         except UserError:
-            warnings.append(f"Удалите запись upload:{self.entry.stem}:… из системного keyring.")
+            warnings.append(
+                f"Убедитесь, что запись upload:{self.entry.stem}:… удалена из системного keyring."
+            )
         try:
             self.entry.unlink(missing_ok=True)
         except OSError:

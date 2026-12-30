@@ -2,9 +2,10 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
-from threading import Event
+from threading import Barrier, Event
 
 import httpx
+import pytest
 
 from tests.client import mcp_client
 from tests.google import Google
@@ -13,6 +14,7 @@ from tests.test_upload import SESSION, UPLOAD
 
 def test_restart_resumes_at_googles_offset_in_the_middle_of_a_chunk(google: Google) -> None:
     assert google.connect().returncode == 0
+    credentials = set(google.secrets)
     video = google.home / "film.mp4"
     video.write_bytes(b"film-data")
     args = {"channel": "UCone", "path": str(video), "title": "Фильм"}
@@ -31,7 +33,7 @@ def test_restart_resumes_at_googles_offset_in_the_middle_of_a_chunk(google: Goog
         operation_id = operation["operation_id"]
         assert operation_id and operation_id in error["content"][0]["text"]
     assert "canary" not in str(error) + client.stderr
-    assert SESSION.encode() in google.secrets.values()
+    assert credentials < google.secrets.keys()
     for path in google.home.rglob("*"):
         if path.is_file():
             assert b"canary" not in path.read_bytes()
@@ -47,7 +49,7 @@ def test_restart_resumes_at_googles_offset_in_the_middle_of_a_chunk(google: Goog
         assert not result["isError"], result
         assert result["structuredContent"] == {"channel_id": "UCone", "video_id": "video-id"}
     assert "canary" not in str(result) + client.stderr
-    assert SESSION.encode() not in google.secrets.values()
+    assert google.secrets.keys() == credentials
     start, first, lost_probe, probe, tail = [r for r in google.requests if r.url.path == UPLOAD]
     assert not lost_probe.content
     assert start.method == "POST" and first.content == video.read_bytes()
@@ -167,6 +169,7 @@ def test_recover_id_for_one_channel_after_kill_and_confirm_completed_upload(goog
 
 def test_lost_final_response_returns_the_id_from_one_empty_probe(google: Google) -> None:
     assert google.connect().returncode == 0
+    credentials = set(google.secrets)
     video = google.home / "film.mp4"
     video.write_bytes(b"film")
 
@@ -183,7 +186,7 @@ def test_lost_final_response_returns_the_id_from_one_empty_probe(google: Google)
         assert not result["isError"], result
         assert result["structuredContent"] == {"channel_id": "UCone", "video_id": "video-id"}
     assert "canary" not in str(result) + client.stderr
-    assert SESSION.encode() not in google.secrets.values()
+    assert google.secrets.keys() == credentials
     start, first, probe = [r for r in google.requests if r.url.path == UPLOAD]
     assert start.method == "POST" and first.content == b"film"
     assert probe.method == "PUT" and str(probe.url) == SESSION
@@ -192,6 +195,7 @@ def test_lost_final_response_returns_the_id_from_one_empty_probe(google: Google)
 
 def test_uncertain_and_expired_sessions_never_start_another_upload(google: Google) -> None:
     args = pause_upload(google)
+    pending = set(google.secrets)
     google.requests.clear()
 
     def status(request: httpx.Request) -> httpx.Response:
@@ -214,12 +218,45 @@ def test_uncertain_and_expired_sessions_never_start_another_upload(google: Googl
         result = client.call("upload_video", **args)
         assert result["isError"] and "истек" in str(result) and "YouTube Studio" in str(result)
         assert "canary" not in str(result)
-        assert SESSION.encode() not in google.secrets.values()
+        assert google.secrets.keys() < pending
+        assert not client.call("list_pending_uploads", channel="UCone")["structuredContent"][
+            "uploads"
+        ]
         assert client.call("upload_video", **args)["isError"]
     requests = [r for r in google.requests if r.url.path == UPLOAD]
     assert len(requests) == 6
     assert all(r.method == "PUT" and not r.content and str(r.url) == SESSION for r in requests)
     assert "canary" not in client.stderr
+
+
+def test_concurrent_uploads_keep_both_sessions_in_a_shared_keyring(google: Google) -> None:
+    assert google.connect().returncode == 0
+    credentials = set(google.secrets)
+    video = google.home / "film.mp4"
+    video.write_bytes(b"film")
+    args = {"channel": "UCone", "path": str(video), "title": "Фильм"}
+    starts = Barrier(2, timeout=5)
+    google.vault_write_delay = 0.2
+
+    def upload(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            location = f"{SESSION}-{starts.wait()}"
+            return httpx.Response(200, headers={"Location": location})
+        if request.content != b"lm":
+            return httpx.Response(308, headers={"Range": "bytes=0-1"})
+        return httpx.Response(201, json={"id": "video-" + str(request.url)[-1]})
+
+    google.routes[UPLOAD] = upload
+    with mcp_client() as first, mcp_client() as second, ThreadPoolExecutor() as pool:
+        uploads = [pool.submit(c.call, "upload_video", **args) for c in (first, second)]
+        operations = [
+            job.result(timeout=10)["structuredContent"]["operation_id"] for job in uploads
+        ]
+    with mcp_client() as client:
+        results = [client.call("upload_video", operation_id=op, **args) for op in operations]
+        assert all(not result["isError"] for result in results), results
+        assert {r["structuredContent"]["video_id"] for r in results} == {"video-0", "video-1"}
+    assert google.secrets.keys() == credentials
 
 
 def test_only_one_process_can_check_and_resume_the_same_session(google: Google) -> None:
@@ -265,11 +302,15 @@ def test_resume_rechecks_file_if_rewritten_while_querying_offset(google: Google)
     assert not probe.content
 
 
-def test_cleanup_failure_preserves_confirmed_video_id(google: Google) -> None:
+@pytest.mark.parametrize("failure", ["locked", "missing"])
+def test_cleanup_failure_preserves_confirmed_video_id(google: Google, failure: str) -> None:
     args = pause_upload(google)
 
     def finished(request: httpx.Request) -> httpx.Response:
-        google.locked = True
+        if failure == "locked":
+            google.locked = True
+        else:
+            google.secrets.clear()
         return httpx.Response(201, json={"id": "done"})
 
     google.routes[UPLOAD] = finished

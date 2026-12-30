@@ -68,6 +68,8 @@ def password(method: str, service: str, name: str, value: str | None = None) -> 
     response = relay(httpx.Request(method, url, content=value))
     if response.status_code == 403:
         raise keyring.errors.KeyringLocked("keyring-canary")
+    if response.status_code == 404:
+        raise keyring.errors.PasswordDeleteError("missing-canary")
     return response.text or None
 
 

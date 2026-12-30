@@ -33,7 +33,12 @@ def native_keyring() -> Iterator[KeyringBackend]:
                 "keyring.backends.kwallet",
                 "keyring.backends.libsecret",
             }:
-                yield candidate
+                # Windows Credential Manager moves the current service entry to a
+                # different target before writing the next one. Keep that move atomic
+                # across processes, including when two separate uploads are active.
+                DATA.mkdir(parents=True, exist_ok=True)
+                with FileLock(DATA / "keyring.lock"):
+                    yield candidate
                 return
     except Exception:
         # Native keyring backends raise OS-specific errors, sometimes with sensitive details.

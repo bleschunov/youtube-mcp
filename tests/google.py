@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
@@ -21,6 +22,7 @@ class Google:
         self.secrets: dict[str, bytes] = {}
         self.scope = ""
         self.locked = False
+        self.vault_write_delay = 0.0
         self.expires_in = 3600
         self.revoked: set[str] = set()
         self.identities: dict[str, str] = {}
@@ -54,9 +56,13 @@ class Google:
             if self.locked:
                 return httpx.Response(403)
             if request.method == "PUT":
-                self.secrets[str(url)] = request.content
-            if request.method == "DELETE":
-                self.secrets.pop(str(url), None)
+                # Windows moves the previous entry aside before replacing a shared target.
+                updated = {**self.secrets, str(url): request.content}
+                if self.vault_write_delay:
+                    time.sleep(self.vault_write_delay)
+                self.secrets = updated
+            if request.method == "DELETE" and self.secrets.pop(str(url), None) is None:
+                return httpx.Response(404)
             return httpx.Response(200, content=self.secrets.get(str(url)))
         self.requests.append(request)
         if url.path in self.routes:
