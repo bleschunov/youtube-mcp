@@ -7,6 +7,31 @@ from youtube_mcp import google, upload
 from youtube_mcp.errors import UserError
 
 
+def list_videos(channel: str, page_token: str | None = None) -> dict[str, object]:
+    """Показать ID и названия видео канала. Для продолжения передайте next_page_token
+    из ответа в поле page_token.
+    """
+    with google.verified_channel(channel) as (http, info):
+        if not info["uploads"]:
+            raise UserError("YouTube не указал плейлист загрузок. Проверьте доступ к каналу.")
+        params = {"playlistId": info["uploads"], "part": "snippet", "maxResults": "50"}
+        if page_token:
+            params["pageToken"] = page_token
+        page = google.api(http, "GET", "playlistItems", params=params)
+    try:
+        videos = [
+            {"id": item["snippet"]["resourceId"]["videoId"], "title": item["snippet"]["title"]}
+            for item in page["items"]
+        ]
+    except KeyError, TypeError:
+        raise UserError("Неполный ответ YouTube. Повторите запрос списка видео.") from None
+    return {
+        "channel_id": info["id"],
+        "videos": videos,
+        "next_page_token": page.get("nextPageToken"),
+    }
+
+
 def owned_video(http: httpx.Client, channel_id: str, video_id: str, *parts: str) -> dict[str, Any]:
     """Load snippet and any additional parts only for the selected channel's video."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", video_id):

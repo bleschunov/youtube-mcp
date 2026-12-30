@@ -36,7 +36,9 @@ class Client:
 
 
 @contextmanager
-def mcp_client(command: Sequence[str] = (COMMAND,)) -> Iterator[Client]:
+def mcp_client(
+    command: Sequence[str] = (COMMAND,), *, kill_on_exit: bool = False
+) -> Iterator[Client]:
     with subprocess.Popen(
         command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
     ) as process:
@@ -56,10 +58,12 @@ def mcp_client(command: Sequence[str] = (COMMAND,)) -> Iterator[Client]:
             yield client
         finally:
             try:
+                if kill_on_exit:
+                    process.kill()
                 rest, client.stderr = process.communicate(timeout=10)
             finally:
                 timer.cancel()
                 if process.poll() is None:
                     process.kill()
-            assert process.returncode == 0, client.stderr
+            assert (process.returncode != 0) == kill_on_exit, client.stderr
             assert not rest

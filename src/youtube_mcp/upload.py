@@ -1,21 +1,50 @@
+import hashlib
+import json
 import mimetypes
 import os
 import re
+import secrets
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from io import BufferedReader
 from pathlib import Path
-from typing import BinaryIO, Literal, TypedDict
+from typing import Annotated, Literal, TypedDict
 
 import httpx
+from mcp.types import CallToolResult, TextContent
 from pydantic import Field
 
 from youtube_mcp import google
 from youtube_mcp.errors import UserError
+from youtube_mcp.upload_state import PendingUpload, operation_lock
 
 UPLOAD = "https://youtube.googleapis.com/upload/youtube/v3/videos"
 CHUNK_SIZE = 8 * 1024 * 1024
 UNKNOWN_RESULT = "Результат загрузки неизвестен. Проверьте видео в YouTube Studio."
+
+
+class ExpiredUpload(UserError):
+    """The session or its publication window has expired."""
+
+
+def check_retry_after(response: httpx.Response) -> None:
+    value = response.headers.get("Retry-After")
+    if value and value != "0":
+        delay = f" через {int(value)} с" if re.fullmatch("[0-9]{1,9}", value) else ""
+        raise UserError(f"YouTube просит повторить попытку позже{delay}.")
+
+
+def check_session(response: httpx.Response) -> None:
+    if response.status_code in {404, 410}:
+        raise ExpiredUpload(
+            "Сессия загрузки истекла. Перед новой загрузкой проверьте видео в YouTube Studio."
+        )
+    if response.is_server_error:
+        check_retry_after(response)
+        raise UserError(UNKNOWN_RESULT)
+    google.check_response(response)
 
 
 class VideoMetadata(TypedDict):
@@ -43,12 +72,17 @@ def video_snippet(
     return snippet
 
 
-def check_schedule(instant: datetime) -> None:
+def check_schedule(instant: datetime, *, active: bool = False) -> None:
     if instant <= datetime.now(UTC):
+        if active:
+            raise ExpiredUpload(
+                "Время публикации publish_at уже прошло. Загрузка остановлена. "
+                "Перед новой загрузкой проверьте видео в YouTube Studio."
+            )
         raise UserError("Укажите в publish_at будущий момент публикации.")
 
 
-def video_status(visibility: str, publish_at: str) -> dict[str, str]:
+def video_status(visibility: str, publish_at: str, *, resume: bool) -> dict[str, str]:
     status = {"privacyStatus": visibility}
     if not publish_at:
         return status
@@ -66,7 +100,9 @@ def video_status(visibility: str, publish_at: str) -> dict[str, str]:
         raise UserError(
             "Укажите в publish_at дату, время и часовой пояс, например 2035-07-01T18:00:00+02:00."
         ) from None
-    check_schedule(instant)
+    # A completed session can still report its ID after the scheduled publication time.
+    if not resume:
+        check_schedule(instant)
     status["publishAt"] = instant.isoformat().replace("+00:00", "Z")
     return status
 
@@ -82,8 +118,44 @@ def check_category(http: httpx.Client, category_id: str) -> None:
         raise UserError("Выберите доступную категорию YouTube или пропустите category_id.")
 
 
+@dataclass(frozen=True)
+class VideoFile:
+    file: BufferedReader
+    size: int
+    mime: str
+    modified_ns: int
+
+    def verify(self) -> None:
+        info = os.fstat(self.file.fileno())
+        if info.st_size != self.size or info.st_mtime_ns != self.modified_ns:
+            raise UserError("Видеофайл изменился. Проверьте исходное видео.")
+
+    def fingerprint(self, channel_id: str, metadata: VideoMetadata) -> str:
+        """Bind the session to the verified channel, local source and actual insert request."""
+        try:
+            source = str(Path(self.file.name).resolve())
+            digest = hashlib.file_digest(self.file, "sha256")
+            self.verify()
+        except OSError:
+            raise UserError("Проверьте доступ к исходному файлу.") from None
+        options = json.dumps([source, self.mime, channel_id, metadata], sort_keys=True)
+        return hashlib.sha256(digest.digest() + options.encode()).hexdigest()
+
+    def read_chunk(self, offset: int) -> bytes:
+        length = min(CHUNK_SIZE, self.size - offset)
+        try:
+            self.file.seek(offset)
+            chunk = self.file.read(length)
+            self.verify()
+        except OSError:
+            raise UserError("Не удалось прочитать видеофайл. Проверьте доступ к файлу.") from None
+        if len(chunk) != length:
+            raise UserError("Размер файла изменился. Проверьте исходное видео.")
+        return chunk
+
+
 @contextmanager
-def open_video(path: str) -> Iterator[tuple[BinaryIO, int, str]]:
+def open_video(path: str) -> Iterator[VideoFile]:
     source = Path(path)
     mime = mimetypes.guess_file_type(source)[0] or "application/octet-stream"
     if not mime.startswith("video/") and mime != "application/octet-stream":
@@ -95,10 +167,10 @@ def open_video(path: str) -> Iterator[tuple[BinaryIO, int, str]]:
     except OSError:
         raise UserError("Не удалось открыть видеофайл. Проверьте путь и права на чтение.") from None
     with file:
-        size = os.fstat(file.fileno()).st_size
-        if not 0 < size <= 256 * 1024**3:
+        info = os.fstat(file.fileno())
+        if not 0 < info.st_size <= 256 * 1024**3:
             raise UserError("Укажите непустой видеофайл размером до 256 ГиБ.")
-        yield file, size, mime
+        yield VideoFile(file, info.st_size, mime, info.st_mtime_ns)
 
 
 def session_url(location: str) -> httpx.URL:
@@ -148,35 +220,81 @@ def uploaded_id(response: httpx.Response) -> str:
     raise UserError(UNKNOWN_RESULT)
 
 
-def transfer(http: httpx.Client, url: httpx.URL, file: BinaryIO, size: int, mime: str) -> str:
-    offset = 0
+def transfer(
+    http: httpx.Client, url: httpx.URL, video: VideoFile, resume: bool, publish_at: str | None
+) -> str:
+    size = video.size
+    offset = probe(http, url, size) if resume else 0
+    if isinstance(offset, str):
+        return offset
     while offset < size:
-        length = min(CHUNK_SIZE, size - offset)
-        try:
-            chunk = file.read(length)
-        except OSError:
-            raise UserError("Не удалось прочитать видеофайл. Проверьте доступ к файлу.") from None
-        if len(chunk) != length:
-            raise UserError("Размер файла изменился. Проверьте исходное видео.")
+        chunk = video.read_chunk(offset)
         end = offset + len(chunk) - 1
-        response = http.put(
-            url,
-            headers={"Content-Type": mime, "Content-Range": f"bytes {offset}-{end}/{size}"},
-            content=chunk,
-            timeout=120,
-        )
+        if publish_at:
+            check_schedule(datetime.fromisoformat(publish_at), active=True)
+        try:
+            response = http.put(
+                url,
+                headers={
+                    "Content-Type": video.mime,
+                    "Content-Range": f"bytes {offset}-{end}/{size}",
+                },
+                content=chunk,
+                timeout=120,
+            )
+        except httpx.HTTPError:
+            if end + 1 == size:
+                result = probe(http, url, size)
+                if isinstance(result, str):
+                    return result
+            raise
         if response.status_code == 308:
+            check_retry_after(response)
             if response.headers.get("Range") != f"bytes=0-{end}":
                 break
             offset = end + 1
             continue
         if response.is_server_error:
+            check_retry_after(response)
+            if end + 1 == size:
+                result = probe(http, url, size)
+                if isinstance(result, str):
+                    return result
             break
-        google.check_response(response)
+        check_session(response)
         if end + 1 == size:
             return uploaded_id(response)
         break
     raise UserError(UNKNOWN_RESULT)
+
+
+def probe(http: httpx.Client, url: httpx.URL, size: int) -> int | str:
+    """Return the first missing byte, or the video ID if YouTube already accepted it."""
+    response = http.put(url, headers={"Content-Range": f"bytes */{size}"}, content=b"")
+    if response.is_success:
+        return uploaded_id(response)
+    if response.status_code == 308:
+        check_retry_after(response)
+        if "Range" not in response.headers:
+            return 0
+        match = re.fullmatch(r"bytes=0-([0-9]{1,12})", response.headers["Range"])
+        if match and (offset := int(match[1]) + 1) < size:
+            return offset
+    else:
+        check_session(response)
+    raise UserError(UNKNOWN_RESULT)
+
+
+def interrupted(channel_id: str, operation_id: str, message: str) -> CallToolResult:
+    text = (
+        f"{message} Для продолжения повторите upload_video с исходными параметрами "
+        f"и operation_id={operation_id}."
+    )
+    return CallToolResult(
+        isError=True,
+        content=[TextContent(type="text", text=text)],
+        structuredContent={"channel_id": channel_id, "operation_id": operation_id},
+    )
 
 
 def upload_video(
@@ -188,22 +306,49 @@ def upload_video(
     category_id: str | None = None,
     visibility: Literal["private", "unlisted", "public"] = "private",
     publish_at: str = Field(default_factory=str, min_length=1),
-) -> dict[str, str]:
+    operation_id: str = Field(default_factory=str, min_length=1),
+) -> Annotated[CallToolResult, dict[str, str]]:
     """Загрузить локальное видео или Shorts. По умолчанию доступ private.
 
     Для публикации по расписанию оставьте visibility=private и укажите в publish_at
     будущий момент с часовым поясом, например 2035-07-01T18:00:00+02:00.
+    При обрыве повторите вызов с теми же параметрами и полученным operation_id.
+    Если ID неизвестен, вызовите list_pending_uploads для этого канала.
     """
     metadata: VideoMetadata = {
         "snippet": video_snippet(title, description, tags, category_id),
-        "status": video_status(visibility, publish_at),
+        "status": video_status(visibility, publish_at, resume=bool(operation_id)),
     }
-    with open_video(path) as (file, size, mime), google.verified_channel(channel) as (http, info):
-        if category_id is not None:
+    with open_video(path) as video, google.verified_channel(channel) as (http, info):
+        if category_id is not None and not operation_id:
             check_category(http, category_id)
-        try:
-            url = start_upload(http, metadata, size, mime)
-            video_id = transfer(http, url, file, size, mime)
-        except httpx.HTTPError, httpx.InvalidURL:
-            raise UserError(f"Ошибка сети. {UNKNOWN_RESULT}") from None
-        return {"channel_id": info["id"], "video_id": video_id}
+        identifier = operation_id or secrets.token_hex(16)
+        channel_id = info["id"]
+        with operation_lock(identifier) as entry:
+            digest = video.fingerprint(channel_id, metadata)
+            pending = PendingUpload(entry, channel_id, title, digest)
+            if not operation_id:
+                try:
+                    url = start_upload(http, metadata, video.size, video.mime)
+                except httpx.HTTPError, httpx.InvalidURL:
+                    raise UserError(f"Ошибка сети. {UNKNOWN_RESULT}") from None
+                pending.save(str(url))
+            else:
+                url = session_url(pending.restore())
+            try:
+                video_id = transfer(
+                    http, url, video, bool(operation_id), metadata["status"].get("publishAt")
+                )
+            except ExpiredUpload as error:
+                raise UserError(f"{error} {pending.discard()}".strip()) from None
+            except httpx.HTTPError, httpx.InvalidURL:
+                return interrupted(channel_id, identifier, f"Ошибка сети. {UNKNOWN_RESULT}")
+            except UserError as error:
+                return interrupted(channel_id, identifier, str(error))
+            result = {"channel_id": channel_id, "video_id": video_id}
+            if warning := pending.discard():
+                result["warning"] = warning
+            return CallToolResult(
+                content=[TextContent(type="text", text=json.dumps(result, ensure_ascii=False))],
+                structuredContent=result,
+            )
