@@ -1,13 +1,14 @@
 RUN := uv run --locked
 
-.PHONY: help sync check lint format typecheck test build smoke
+.PHONY: help sync check lint format typecheck test build smoke smoke-pypi
 
 help:
 	@echo "make sync      — установить зависимости из uv.lock"
 	@echo "make check     — запустить Ruff, mypy и тесты с покрытием"
 	@echo "make format    — исправить замечания Ruff и форматирование"
 	@echo "make build     — собрать wheel и исходный дистрибутив"
-	@echo "make smoke     — проверить собранный wheel через uvx"
+	@echo "make smoke     — проверить дистрибутивы и запустить wheel через uvx"
+	@echo "make smoke-pypi — проверить опубликованную версию через uvx"
 
 sync:
 	uv sync --locked
@@ -32,5 +33,8 @@ build:
 	uv build --no-sources
 
 smoke:
-	test -f "$(wildcard dist/*.whl)"
-	MCP_WHEEL="$(wildcard dist/*.whl)" $(RUN) pytest -q tests/test_startup.py
+	$(RUN) python scripts/check_dist.py
+	MCP_FROM="$(abspath $(wildcard dist/*.whl))" $(RUN) pytest -q tests/test_startup.py
+
+smoke-pypi:
+	MCP_FROM="bleschunov-youtube-mcp==$$(uv version --short)" $(RUN) pytest -q tests/test_startup.py
