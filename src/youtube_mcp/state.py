@@ -46,6 +46,19 @@ def set_secret(name: str, value: str) -> None:
         backend.set_password(APP, name, value)
 
 
+def delete_secret(name: str) -> None:
+    with native_keyring() as backend:
+        backend.delete_password(APP, name)
+
+
+def save_json(path: Path, value: dict[str, str]) -> None:
+    """Atomically replace a state file under the caller's lock."""
+    with TemporaryDirectory(dir=path.parent) as directory:
+        temp = Path(directory) / path.name
+        temp.write_text(json.dumps(value), encoding="utf-8")
+        temp.replace(path)
+
+
 def channels() -> dict[str, str]:
     if not CHANNELS.exists():
         return {}
@@ -87,10 +100,7 @@ def save_channel(channel_id: str, title: str, credentials: str) -> None:
         entries = channels()
         entries[channel_id] = title
         set_secret(f"channel:{channel_id}", credentials)
-        with TemporaryDirectory(dir=DATA) as directory:
-            temp = Path(directory) / CHANNELS.name
-            temp.write_text(json.dumps(entries), encoding="utf-8")
-            temp.replace(CHANNELS)
+        save_json(CHANNELS, entries)
 
 
 def get_secret(name: str) -> str | None:

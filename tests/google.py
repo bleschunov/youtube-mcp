@@ -4,7 +4,7 @@ import json
 import os
 import subprocess
 from collections.abc import Callable
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from urllib.parse import parse_qsl, urlencode
@@ -55,6 +55,8 @@ class Google:
                 return httpx.Response(403)
             if request.method == "PUT":
                 self.secrets[str(url)] = request.content
+            if request.method == "DELETE":
+                self.secrets.pop(str(url), None)
             return httpx.Response(200, content=self.secrets.get(str(url)))
         self.requests.append(request)
         if url.path in self.routes:
@@ -143,8 +145,8 @@ def serve(google: Google) -> HTTPServer:
             self.end_headers()
             self.wfile.write(response.content)
 
-        do_POST = do_PUT = do_GET
+        do_POST = do_PUT = do_DELETE = do_GET
 
-    server = HTTPServer(("127.0.0.1", 0), Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
     return server
