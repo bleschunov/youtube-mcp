@@ -3,7 +3,7 @@ from typing import Any
 
 import httpx
 
-from youtube_mcp import google
+from youtube_mcp import google, upload
 from youtube_mcp.errors import UserError
 
 
@@ -42,3 +42,56 @@ def get_video_status(channel: str, video_id: str) -> dict[str, str | None]:
     if "processingFailureReason" in details:
         result["processing_failure_reason"] = details["processingFailureReason"]
     return result
+
+
+def update_video_metadata(
+    channel: str,
+    video_id: str,
+    title: str | None = None,
+    description: str | None = None,
+    tags: list[str] | None = None,
+    category_id: str | None = None,
+) -> dict[str, object]:
+    """Изменить название, описание, теги или категорию видео, сохранив пропущенные поля."""
+    if title is None and description is None and tags is None and category_id is None:
+        raise UserError(
+            "Укажите хотя бы одно поле из списка title, description, tags, category_id."
+        )
+    with google.verified_channel(channel) as (http, info):
+        current = owned_video(http, info["id"], video_id)["snippet"]
+        snippet = upload.video_snippet(
+            title if title is not None else current["title"],
+            description if description is not None else current.get("description", ""),
+            tags if tags is not None else current.get("tags"),
+            category_id if category_id is not None else current["categoryId"],
+        )
+        if category_id is not None:
+            upload.check_category(http, category_id)
+        if tags == []:
+            snippet["tags"] = []
+        for key in ("defaultLanguage", "defaultAudioLanguage"):
+            if key in current:
+                snippet[key] = current[key]
+        updated = google.api(
+            http,
+            "PUT",
+            "videos",
+            params={"part": "snippet"},
+            json={"id": video_id, "snippet": snippet},
+        )
+    saved = updated.get("snippet")
+    if (
+        updated.get("id") != video_id
+        or not isinstance(saved, dict)
+        or not saved.get("title")
+        or not saved.get("categoryId")
+    ):
+        raise UserError("Неполный ответ YouTube. Проверьте результат в YouTube Studio.")
+    return {
+        "channel_id": info["id"],
+        "video_id": updated["id"],
+        "title": saved["title"],
+        "description": saved.get("description", ""),
+        "tags": saved.get("tags", []),
+        "category_id": saved["categoryId"],
+    }
